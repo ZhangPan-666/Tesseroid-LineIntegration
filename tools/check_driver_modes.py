@@ -13,8 +13,6 @@ mpi=args.mpi_dir.resolve()
 mpiexec=args.mpiexec
 base=args.scratch.resolve()
 base.mkdir(parents=True,exist_ok=True)
-env=os.environ.copy()
-env['OMP_NUM_THREADS']='2'
 suffix='.exe' if os.name=='nt' else ''
 
 def doubles(values): return struct.pack('<'+'d'*len(values),*values)
@@ -31,6 +29,7 @@ def run(name,folder,parameter,result,content,use_mpi):
     directory.mkdir(exist_ok=True)
     (directory/parameter).write_bytes(content)
     command=([str(mpiexec),'-n','2'] if use_mpi else [])+[str(folder/(name+suffix))]
+    env = dict(os.environ, OMP_NUM_THREADS='2') if name.endswith('OpenMP') else None
     p=subprocess.run(command,cwd=directory,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=90)
     (directory/'run.log').write_bytes(p.stdout)
     if p.returncode: raise RuntimeError(f'{name} returned {p.returncode}: {p.stdout.decode(errors="replace")}')

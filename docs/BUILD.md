@@ -26,7 +26,7 @@ cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DTLI_BUILD_MPI=ON -DTLI_BUIL
 cmake --build build-mpi --config Release --parallel 2
 ```
 
-Every MPI executable links MPI only. OpenMP targets are separate even when both build switches are enabled. Do not add global OpenMP flags to MPI builds. Example cluster use, from the shell-validation working directory:
+Every MPI executable links MPI only. OpenMP targets are separate even when both build switches are enabled. Do not add global OpenMP flags to MPI builds. The Slurm scripts request one CPU per rank and bind each rank to a core. Example cluster use, from the shell-validation working directory:
 
 ```sh
 mpirun -np 4 /absolute/path/to/build-mpi/shell_validation 60

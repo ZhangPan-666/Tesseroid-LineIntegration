@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #include <omp.h>
 #endif
 
@@ -786,7 +786,7 @@ inline Values explicit_sum_outside_rectangle(
     const double dlon = g.dlon_deg * degree;
     const double lon_west = g.lon_west_deg() * degree;
     const double lat_south = g.lat_south_deg() * degree;
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #pragma omp parallel for reduction(+ : constant_coefficient, radius_squared_coefficient, inverse_radius_coefficient) schedule(static) if(!omp_in_parallel())
 #endif
     for (long long jj = 0; jj < static_cast<long long>(g.nlat); ++jj) {
@@ -852,7 +852,7 @@ inline Values explicit_sum_outside_rectangle_shared(
         double full_constant = 0.0;
         double full_radius_squared = 0.0;
         double full_inverse_radius = 0.0;
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #pragma omp parallel for reduction(+ : full_constant, full_radius_squared, full_inverse_radius) schedule(static) if(!omp_in_parallel())
 #endif
         for (long long jj = 0; jj < static_cast<long long>(g.nlat); ++jj) {
@@ -1866,7 +1866,7 @@ inline void MassShellIntegrationOpenMP(
     const std::vector<double> rho(rhoIn, rhoIn + count);
     const auto grid = tli_mmsi_detail::make_grid(
         Lons, Lone, Lats, Late, dLon, dLat, count);
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #pragma omp parallel for schedule(dynamic) if(NumPoint > 1)
 #endif
     for (int i = 0; i < NumPoint; ++i) {
@@ -1931,7 +1931,7 @@ inline void MagnetizationShellIntegrationOpenMP(
     const std::vector<double> mx(MxIn, MxIn + count);
     const std::vector<double> my(MyIn, MyIn + count);
     const std::vector<double> mz(MzIn, MzIn + count);
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #pragma omp parallel for schedule(dynamic)
 #endif
     for (int i = 0; i < NumPoint; ++i)
