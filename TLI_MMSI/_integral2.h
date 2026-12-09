@@ -1,5 +1,6 @@
 #pragma once
 
+#include "_integral.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -67,7 +68,9 @@ struct TensorEvalResult {
 };
 
 inline double sum4(const std::array<double, 4>& values) {
-    return values[0] + values[1] + values[2] + values[3];
+    double sum=0.0,correction=0.0;
+    for(double value:values) detail::compensated_add(value,sum,correction);
+    return sum+correction;
 }
 
 class RectangleQueue {
@@ -130,7 +133,7 @@ class RectangleQueue {
 template <class Func>
 inline TensorEvalResult PartitionIntegralQuad(
     double thetaL, double thetaR, double phiB, double phiT,
-    bool& firstFunEval, int& nfe, double xmin, double xmax,
+    int& nfe, double xmin, double xmax,
     double ymin, double ymax, const Func& function) {
     TensorEvalResult result;
     constexpr double tiny = 100.0 * std::numeric_limits<double>::epsilon();
@@ -151,9 +154,17 @@ inline TensorEvalResult PartitionIntegralQuad(
     for (std::size_t i = 0; i < 14; ++i) {
         theta[i] = thetaL + rule.nodes[i] * dtheta;
         phi[i] = phiB + rule.nodes[i] * dphi;
-        x[i] = 0.5 * (xmax + xmin) +
-               0.5 * (xmax - xmin) * std::cos(theta[i]);
-        y[i] = ymin + (0.5 + 0.5 * std::cos(phi[i])) * dydt;
+        auto coordinate=[](double t,double lo,double hi){
+            constexpr double pi=3.14159265358979323846;
+            if(t<0.5*pi){
+                const double s=std::sin(0.5*t);
+                return std::fma(lo-hi,s*s,hi);
+            }
+            const double c=std::cos(0.5*t);
+            return std::fma(hi-lo,c*c,lo);
+        };
+        x[i]=coordinate(theta[i],xmin,xmax);
+        y[i]=coordinate(phi[i],ymin,ymax);
     }
     for (std::size_t i = 0; i < 14; ++i) {
         for (std::size_t j = 0; j < 14; ++j) {
@@ -164,13 +175,12 @@ inline TensorEvalResult PartitionIntegralQuad(
 
     Matrix14 values = function(X, Y);
     ++nfe;
-    firstFunEval = false;
     const double scale = 0.0625 * dtheta * dphi;
 
     for (std::size_t phiHalf = 0; phiHalf < 2; ++phiHalf) {
         for (std::size_t thetaHalf = 0; thetaHalf < 2; ++thetaHalf) {
             double high = 0.0;
-            double low = 0.0;
+            double difference=0.0,high_correction=0.0,error_correction=0.0;
             for (std::size_t i = 0; i < 7; ++i) {
                 const std::size_t row = phiHalf * 7 + i;
                 const double phiJacobian = dydt * std::sin(phi[row]);
@@ -179,16 +189,15 @@ inline TensorEvalResult PartitionIntegralQuad(
                     const double jacobian = 0.25 * (xmax - xmin) *
                                             phiJacobian * std::sin(theta[col]);
                     const double weightedValue = values(row, col) * jacobian;
-                    high += rule.high_weights[i] * rule.high_weights[j] *
-                            weightedValue;
-                    low += rule.low_weights[i] * rule.low_weights[j] *
-                           weightedValue;
+                    const double wh=rule.high_weights[i]*rule.high_weights[j];
+                    const double wl=rule.low_weights[i]*rule.low_weights[j];
+                    detail::compensated_add(wh*weightedValue,high,high_correction);
+                    detail::compensated_add((wh-wl)*weightedValue,difference,error_correction);
                 }
             }
             const std::size_t quadrant = phiHalf * 2 + thetaHalf;
-            result.qsub[quadrant] = high * scale;
-            result.esub[quadrant] = std::abs(low * scale -
-                                                    result.qsub[quadrant]);
+            result.qsub[quadrant]=(high+high_correction)*scale;
+            result.esub[quadrant]=std::abs((difference+error_correction)*scale);
         }
     }
     return result;
@@ -200,7 +209,6 @@ inline double integral2t(const Func& function, double xmin, double xmax,
                          double relativeTolerance = 1e-6, int maxFunEvals = 1000,
                          Integral2Info* info = nullptr) {
     constexpr double pi = 3.141592653589793238462643383279502884;
-    bool firstFunEval = true;
     int nfe = 0;
     const double thetaL = 0.0;
     const double thetaR = pi;
@@ -209,15 +217,15 @@ inline double integral2t(const Func& function, double xmin, double xmax,
     const double area = pi * pi;
 
     auto first = PartitionIntegralQuad(
-        thetaL, thetaR, phiB, phiT, firstFunEval, nfe,
+        thetaL, thetaR, phiB, phiT, nfe,
         xmin, xmax, ymin, ymax, function);
-    double integral = sum4(first.qsub);
+    double integral = sum4(first.qsub),correction=0.0;
     const double eps100 = 100.0 * std::numeric_limits<double>::epsilon();
     relativeTolerance = std::max(relativeTolerance, eps100);
     const double relativeEighth = std::max(relativeTolerance / 8.0, eps100);
     const double absoluteEighth = absoluteTolerance / 8.0;
     double tolerance = std::max(absoluteEighth,
-                                relativeEighth * std::abs(integral));
+                                relativeEighth * std::abs(integral+correction));
     double adjust = 1.0;
 
     RectangleQueue manager;
@@ -227,9 +235,10 @@ inline double integral2t(const Func& function, double xmin, double xmax,
     bool maxNFEWarn = false;
 
     while (!manager.empty() && manager.errBnd() > tolerance) {
+        if(nfe>=maxFunEvals){ maxNFEWarn=true; break; }
         const SubRectangle rect = manager.pop();
         auto next = PartitionIntegralQuad(
-            rect.L, rect.R, rect.B, rect.T, firstFunEval, nfe,
+            rect.L, rect.R, rect.B, rect.T, nfe,
             xmin, xmax, ymin, ymax, function);
         if (!next.subdivided) {
             minRectWarn = true;
@@ -241,15 +250,11 @@ inline double integral2t(const Func& function, double xmin, double xmax,
         adjust = rect.e > 0.0
                      ? std::min(1.0, std::abs(rect.q - newIntegral) / rect.e)
                      : 1.0;
-        integral += newIntegral - rect.q;
+        detail::compensated_add(newIntegral-rect.q,integral,correction);
         tolerance = std::max(absoluteEighth,
-                             relativeEighth * std::abs(integral));
+                             relativeEighth * std::abs(integral+correction));
         manager.saveRectInfo(next.qsub, next.esub, rect.L, rect.R,
                              rect.B, rect.T, tolerance, area, eps100, adjust);
-        if (nfe >= maxFunEvals) {
-            maxNFEWarn = true;
-            break;
-        }
     }
 
     if (info != nullptr) {
@@ -258,7 +263,7 @@ inline double integral2t(const Func& function, double xmin, double xmax,
         info->maxNFEWarn = maxNFEWarn;
         info->NFE = nfe;
     }
-    return integral;
+    return integral+correction;
 }
 
 }

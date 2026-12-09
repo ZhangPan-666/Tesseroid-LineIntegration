@@ -13,6 +13,12 @@ See [the reproduction guide](../docs/REPRODUCIBILITY.md) for dependencies, worki
 | RunTimeTest1 | Single-tesseroid MPI timing |
 | RunTimeTest2 | Global topographic-shell timing |
 | RunTimeTest3 | Global magnetization-shell timing |
+| RTT4 | 20-component MPI smoke checks and terrain-shell scheduling comparisons |
+| RTT5 | Communication-only MPI diagnostics |
 | Analysis | Statistics recomputed from archived validation arrays |
 
 The snapshot lacks an exact source-version link for some archived runs. Those arrays remain historical research data. Global source models, resampling provenance and several external plotting/reference dependencies are not contained in the original requested directory. The package does not claim all experiments are self-contained.
+
+## Slurm runs
+
+RunTimeTest1–3, Test2, RTT4 and RTT5 each have their own job script and source files. Upload the contents of the chosen directory to the working directory in its Slurm directives and run `sbatch run.pbs`. For packages with external model or observation inputs, use the exact filenames and SHA-256 values in that directory's `Cluster*.sha256`. Large model binaries are distributed separately. RTT5 requires only its own communication-test files. [Numerical verification](../Tests/numerical_stability.md)

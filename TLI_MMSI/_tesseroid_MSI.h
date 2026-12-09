@@ -165,11 +165,8 @@ inline double interpolate_column(const Grid& g, const std::vector<double>& f,
         return f[index(g, column, g.nlat - 1)];
 
     const std::size_t j0 = static_cast<std::size_t>(std::floor(u));
-    const double lat0 = (g.lat_first_deg + static_cast<double>(j0) * g.dlat_deg) * degree;
-    const double lat1 = lat0 + g.dlat_deg * degree;
-    const double x0 = std::sin(lat0), x1 = std::sin(lat1);
-    const double x = std::sin(lat_deg * degree);
-    const double t = x1 == x0 ? 0.0 : (x - x0) / (x1 - x0);
+    const double lat0=g.lat_first_deg+static_cast<double>(j0)*g.dlat_deg;
+    const double t=sphinterp::latitude_fraction(lat_deg,lat0,g.dlat_deg);
     return std::fma(t, f[index(g, column, j0 + 1)] - f[index(g, column, j0)],
                     f[index(g, column, j0)]);
 }
@@ -243,12 +240,8 @@ inline ColumnInterpolation prepare_column_interpolation(const Grid& g,
     if (u >= static_cast<double>(g.nlat - 1))
         return {g.nlat - 1, g.nlat - 1, 0.0};
     const std::size_t j0 = static_cast<std::size_t>(std::floor(u));
-    const double lat0 =
-        (g.lat_first_deg + static_cast<double>(j0) * g.dlat_deg) * degree;
-    const double lat1 = lat0 + g.dlat_deg * degree;
-    const double x0 = std::sin(lat0), x1 = std::sin(lat1);
-    const double x = std::sin(lat_deg * degree);
-    return {j0, j0 + 1, x1 == x0 ? 0.0 : (x - x0) / (x1 - x0)};
+    const double lat0=g.lat_first_deg+static_cast<double>(j0)*g.dlat_deg;
+    return {j0,j0+1,sphinterp::latitude_fraction(lat_deg,lat0,g.dlat_deg)};
 }
 
 inline double interpolate_prepared(const Grid& g,
@@ -339,20 +332,9 @@ inline double interpolate_point_smooth(const Grid& g,
         const double fm = interpolate_row_smooth(g, field, jm, lon_deg);
         const double f0 = interpolate_row_smooth(g, field, j0, lon_deg);
         const double fp = interpolate_row_smooth(g, field, jp, lon_deg);
-        const double xm = std::sin(
-            (g.lat_first_deg + static_cast<double>(knot - 1) *
-             g.dlat_deg) * degree);
-        const double x0 = std::sin(
-            (g.lat_first_deg + static_cast<double>(knot) *
-             g.dlat_deg) * degree);
-        const double xp = std::sin(
-            (g.lat_first_deg + static_cast<double>(knot + 1) *
-             g.dlat_deg) * degree);
-        const double x = std::sin(lat_deg * degree);
-        const double left = std::fma(
-            (x - x0) / (x0 - xm), f0 - fm, f0);
-        const double right = std::fma(
-            (x - x0) / (xp - x0), fp - f0, f0);
+        const double center=g.lat_first_deg+static_cast<double>(knot)*g.dlat_deg;
+        const double left=std::fma(sphinterp::latitude_fraction(lat_deg,center,-g.dlat_deg),fm-f0,f0);
+        const double right=std::fma(sphinterp::latitude_fraction(lat_deg,center,g.dlat_deg),fp-f0,f0);
         const double weight = smoothstep5(
             (u - static_cast<double>(knot) + half_width) /
             (2.0 * half_width));
@@ -455,15 +437,14 @@ struct PreparedVectorGridLine {
     EdgeKind kind = EdgeKind::Latitude;
     double fixed = 0.0;
     detail::Jet r{};
-    detail::JVec3 n{};
+    detail::LocalFrame frame{};
 };
 
 inline PreparedVectorGridLine prepare_vector_grid_line(
     EdgeKind kind, double fixed, const Point& point) {
     const detail::ScopedJetContext context(requested_component_context);
-    const detail::JVec3 x = detail::observation_jet(point);
-    const detail::Jet radius = detail::sqrt(detail::dot(x, x));
-    return {kind, fixed, radius, detail::div(x, radius)};
+    const detail::Jet radius=detail::observation_radius_jet(point.r);
+    return {kind,fixed,radius,detail::local_frame(point,radius)};
 }
 
 inline Values prepared_jump_vector(const PreparedVectorGridLine& prepared,
@@ -471,15 +452,13 @@ inline Values prepared_jump_vector(const PreparedVectorGridLine& prepared,
                                    const State& negative,
                                    double parameter) {
     const detail::ScopedJetContext context(requested_component_context);
-    Edge edge{prepared.kind, prepared.fixed, 0.0, 0.0, +1};
-    detail::Vec3 source{}, tangent{};
-    double alpha = 0.0;
-    detail::source_geometry(edge, parameter, source, tangent, alpha);
-    const detail::DirectionCosine cosine =
-        detail::direction_cosine(prepared.n, source);
-    const detail::Jet boundary =
-        alpha * detail::dot(prepared.n, tangent) *
-        material_jump_kernel(positive,negative,prepared,cosine);
+    const bool latitude=prepared.kind==EdgeKind::Latitude;
+    const double lat=latitude ? prepared.fixed : parameter;
+    const double lon=latitude ? parameter : prepared.fixed;
+    const auto& frame=prepared.frame;
+    const auto edge=detail::local_edge(frame,lat,lat-frame.lat,lon-frame.lon,prepared.kind);
+    const detail::Jet boundary=(latitude ? std::cos(lat) : 1.0)*edge.tangent*
+        material_jump_kernel(positive,negative,prepared,edge.angle);
     return detail::derivatives(boundary);
 }
 
@@ -551,9 +530,9 @@ inline Values selected_longitude_aggregate_vector(
 
 struct SharedPointCache {
     struct RadialCoefficients {
-        double constant = 0.0;
-        double radius_squared = 0.0;
-        double inverse_radius = 0.0;
+        double value = 0.0;
+        double slope = 0.0;
+        double inverse_part = 0.0;
     };
 
     std::vector<PreparedVectorGridLine> latitude_lines;
@@ -581,30 +560,27 @@ inline std::vector<std::size_t> missing_indices(
 
 using RadialCoefficients = SharedPointCache::RadialCoefficients;
 
-inline void accumulate_radial_face(double radius, double weight,
-                                   const Point& point, double sign,
-                                   RadialCoefficients& coefficients) {
-    const double signed_weight = sign * weight;
-    if (point.r < radius) {
-        coefficients.constant += signed_weight * radius * radius;
-        coefficients.radius_squared -= signed_weight / 3.0;
-    } else {
-        coefficients.inverse_radius +=
-            signed_weight * (2.0 / 3.0) * radius * radius * radius;
+inline RadialCoefficients radial_layer(double lo,double hi,double r,double weight) {
+    const double width=hi-lo;
+    if(r<lo) return {weight*width*(hi+lo),0.0,0.0};
+    if(r>=hi){
+        const double v=(2.0/3.0)*weight*width*(hi*hi+hi*lo+lo*lo)/r;
+        return {v,-v,v};
     }
+    const double below=(2.0/3.0)*(r-lo)*(r*r+r*lo+lo*lo)/r;
+    return {weight*((hi-r)*(hi+r)+below),-weight*below,
+            -(2.0/3.0)*weight*lo*lo*(lo/r)};
 }
 
-inline Values radial_derivatives(const RadialCoefficients& coefficients,
-                                const Point& point) {
-    Values sum{};
+inline Values radial_derivatives(const RadialCoefficients& c,const Point& point) {
     const detail::ScopedJetContext context(requested_component_context);
-    const detail::JVec3 x = detail::observation_jet(point);
-    const detail::Jet radius = detail::sqrt(detail::dot(x, x));
-    const detail::Jet c0 = coefficients.constant +
-        coefficients.radius_squared * radius * radius +
-        coefficients.inverse_radius / radius;
-    sum = detail::derivatives(c0);
-    return sum;
+    const detail::Jet t=(detail::observation_radius_jet(point.r)-point.r)/point.r;
+    return detail::derivatives(c.value+t*(c.slope+t*(0.5*c.slope+
+        1.5*c.inverse_part-t*c.inverse_part)));
+}
+
+inline double latitude_measure(double lo,double hi) {
+    return 2.0*std::cos(lo+0.5*(hi-lo))*std::sin(0.5*(hi-lo));
 }
 
 template <class Function>
@@ -726,23 +702,46 @@ inline Values integrate_vector_line(
         for (std::size_t k = 0; k < total.size(); ++k)
             detail::compensated_add(value[k], total[k], correction[k]);
     };
+    // At high latitudes a nearby meridian can be much closer than one grid step.
+    const double separation = edge.kind == EdgeKind::Longitude
+        ? detail::angular_separation(point, geometric, edge.fixed)
+        : interpolation_step;
+    const bool narrow_projection = separation > position_tolerance &&
+                                   separation < 0.25 * interpolation_step;
     for (std::size_t i = 1; i < panel.size(); ++i) {
         const double a = panel[i - 1], b = panel[i];
+        if (narrow_projection) {
+            const double left = std::asinh((a - geometric) / separation);
+            const double right = std::asinh((b - geometric) / separation);
+            constexpr double transformed_step = 0.75;
+            const int pieces = std::max(1, static_cast<int>(std::ceil((right - left) / transformed_step)));
+            const double step = (right - left) / pieces;
+            auto mapped = [&](double u) {
+                Values value = function(std::fma(separation, std::sinh(u), geometric));
+                const double jacobian = separation * std::cosh(u);
+                for (double& item : value)
+                    item *= jacobian;
+                return value;
+            };
+            for (int j = 0; j < pieces; ++j)
+                accumulate(gauss10_vector(mapped, left + j * step,
+                    j + 1 == pieces ? right : left + (j + 1) * step));
+            continue;
+        }
         const bool projection_left = projection_at(a);
         const bool projection_right = projection_at(b);
         if (projection_left || projection_right) {
             auto mapped = [&](double s) {
                 double coordinate = 0.0, jacobian = 0.0;
                 if (projection_left && projection_right) {
-                    coordinate = a + 0.5 * (b - a) *
-                                         (1.0 - std::cos(s));
+                    coordinate = a+(b-a)*std::pow(std::sin(0.5*s),2);
                     jacobian = 0.5 * (b - a) * std::sin(s);
                 } else if (projection_left) {
-                    coordinate = a + (b - a) * (1.0 - std::cos(s));
+                    coordinate=a+2.0*(b-a)*std::pow(std::sin(0.5*s),2);
                     jacobian = (b - a) * std::sin(s);
                 } else {
-                    coordinate = a + (b - a) * std::sin(s);
-                    jacobian = (b - a) * std::cos(s);
+                    coordinate=b-2.0*(b-a)*std::pow(std::sin(0.5*s),2);
+                    jacobian=(b-a)*std::sin(s);
                 }
                 Values value = function(coordinate);
                 for (double& item : value)
@@ -780,14 +779,14 @@ inline Values explicit_sum_outside_rectangle(
     const Grid& g, const std::vector<double>& r2,
     const std::vector<double>& r1, const std::vector<double>& rho,
     const Point& point, const AngularRectangle& hole) {
-    double constant_coefficient = 0.0;
-    double radius_squared_coefficient = 0.0;
-    double inverse_radius_coefficient = 0.0;
+    double sum_value = 0.0;
+    double sum_slope = 0.0;
+    double sum_inverse = 0.0;
     const double dlon = g.dlon_deg * degree;
     const double lon_west = g.lon_west_deg() * degree;
     const double lat_south = g.lat_south_deg() * degree;
 #if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
-#pragma omp parallel for reduction(+ : constant_coefficient, radius_squared_coefficient, inverse_radius_coefficient) schedule(static) if(!omp_in_parallel())
+#pragma omp parallel for reduction(+ : sum_value, sum_slope, sum_inverse) schedule(static) if(!omp_in_parallel())
 #endif
     for (long long jj = 0; jj < static_cast<long long>(g.nlat); ++jj) {
         const std::size_t j = static_cast<std::size_t>(jj);
@@ -806,36 +805,19 @@ inline Values explicit_sum_outside_rectangle(
                 0.0, std::min(lon2, hole.lon2) - std::max(lon1, hole.lon1));
             const double overlap_lat1 = std::max(lat1, hole.lat1);
             const double overlap_lat2 = std::min(lat2, hole.lat2);
-            const double overlap = overlap_lon > 0.0 && overlap_lat2 > overlap_lat1
-                ? overlap_lon * (std::sin(overlap_lat2) - std::sin(overlap_lat1))
-                : 0.0;
-            const double full = dlon * (std::sin(lat2) - std::sin(lat1));
-            const double weight = std::max(0.0, full - overlap) * state.rho;
-            auto accumulate_face = [&](double a, double sign) {
-                const double signed_weight = sign * weight;
-                if (point.r < a) {
-                    constant_coefficient += signed_weight * a * a;
-                    radius_squared_coefficient -= signed_weight / 3.0;
-                } else {
-                    inverse_radius_coefficient +=
-                        signed_weight * (2.0 / 3.0) * a * a * a;
-                }
-            };
-            accumulate_face(state.r2, +1.0);
-            accumulate_face(state.r1, -1.0);
+            const double full_lat=latitude_measure(lat1,lat2);
+            double area=dlon*full_lat;
+            if(overlap_lon>0.0 && overlap_lat2>overlap_lat1){
+                const double margin_lon=std::max(0.0,std::min(lon2,hole.lon1)-lon1)
+                                      +std::max(0.0,lon2-std::max(lon1,hole.lon2));
+                area=margin_lon*full_lat+overlap_lon*(latitude_measure(lat1,overlap_lat1)
+                                                    +latitude_measure(overlap_lat2,lat2));
+            }
+            const auto term=radial_layer(state.r1,state.r2,point.r,area*state.rho);
+            sum_value+=term.value; sum_slope+=term.slope; sum_inverse+=term.inverse_part;
         }
     }
-    Values sum{};
-    {
-        const detail::ScopedJetContext context(requested_component_context);
-        const detail::JVec3 x = detail::observation_jet(point);
-        const detail::Jet radius = detail::sqrt(detail::dot(x, x));
-        const detail::Jet c0 = constant_coefficient +
-            radius_squared_coefficient * radius * radius +
-            inverse_radius_coefficient / radius;
-        sum = detail::derivatives(c0);
-    }
-    return sum;
+    return radial_derivatives({sum_value,sum_slope,sum_inverse},point);
 }
 
 inline Values explicit_sum_outside_rectangle_shared(
@@ -849,11 +831,11 @@ inline Values explicit_sum_outside_rectangle_shared(
     const double lat_south = g.lat_south_deg() * degree;
     if (!cache.has_full_radial) {
         const double full_weight_scale = dlon;
-        double full_constant = 0.0;
-        double full_radius_squared = 0.0;
-        double full_inverse_radius = 0.0;
+        double sum_value = 0.0;
+        double sum_slope = 0.0;
+        double sum_inverse = 0.0;
 #if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
-#pragma omp parallel for reduction(+ : full_constant, full_radius_squared, full_inverse_radius) schedule(static) if(!omp_in_parallel())
+#pragma omp parallel for reduction(+ : sum_value, sum_slope, sum_inverse) schedule(static) if(!omp_in_parallel())
 #endif
         for (long long jj = 0; jj < static_cast<long long>(g.nlat); ++jj) {
             const std::size_t j = static_cast<std::size_t>(jj);
@@ -867,17 +849,13 @@ inline Values explicit_sum_outside_rectangle_shared(
                 if (!active(state))
                     continue;
                 const double weight = full_weight_scale *
-                    (std::sin(lat2) - std::sin(lat1)) * state.rho;
-                RadialCoefficients local{};
-                accumulate_radial_face(state.r2, weight, point, +1.0, local);
-                accumulate_radial_face(state.r1, weight, point, -1.0, local);
-                full_constant += local.constant;
-                full_radius_squared += local.radius_squared;
-                full_inverse_radius += local.inverse_radius;
+                    latitude_measure(lat1,lat2) * state.rho;
+                const auto term=radial_layer(state.r1,state.r2,point.r,weight);
+                sum_value+=term.value; sum_slope+=term.slope; sum_inverse+=term.inverse_part;
             }
         }
-        cache.full_radial = {full_constant, full_radius_squared,
-                             full_inverse_radius};
+        cache.full_radial = {sum_value, sum_slope,
+                             sum_inverse};
         cache.has_full_radial = true;
     }
 
@@ -916,11 +894,11 @@ inline Values explicit_sum_outside_rectangle_shared(
             if (!(overlap_lon > 0.0))
                 continue;
             const double overlap = overlap_lon *
-                (std::sin(overlap_lat2) - std::sin(overlap_lat1)) * state.rho;
-            accumulate_radial_face(state.r2, overlap, point, -1.0,
-                                   coefficients);
-            accumulate_radial_face(state.r1, overlap, point, +1.0,
-                                   coefficients);
+                latitude_measure(overlap_lat1,overlap_lat2) * state.rho;
+            const auto term=radial_layer(state.r1,state.r2,point.r,overlap);
+            coefficients.value-=term.value;
+            coefficients.slope-=term.slope;
+            coefficients.inverse_part-=term.inverse_part;
         }
     }
     return radial_derivatives(coefficients, point);
@@ -1048,8 +1026,12 @@ inline Values constant_tesseroid_estimate(
         rectangle.lat2 <= rectangle.lat1)
         return values;
     Prism prism;
-    prism.lon1 = rectangle.lon1;
-    prism.lon2 = rectangle.lon2;
+    // Rotate the local frame so the source rectangle remains continuous at the seam.
+    const double half_width = 0.5 * (rectangle.lon2 - rectangle.lon1);
+    const double center = std::remainder(
+        0.5 * (rectangle.lon1 + rectangle.lon2) - point.lon, 2.0 * PI);
+    prism.lon1 = center - half_width;
+    prism.lon2 = center + half_width;
     prism.lat1 = rectangle.lat1;
     prism.lat2 = rectangle.lat2;
     prism.r1 = state.r1;
@@ -1057,7 +1039,7 @@ inline Values constant_tesseroid_estimate(
     prism.density = state.rho;
     EstimateOptions options;
     options.gravitational_constant = 1.0;
-    constexpr double tolerance_floor = 1.0e-10;
+    constexpr double tolerance_floor = 1.0e-13;
     options.integration.atol = std::max(
         std::max(absolute_tolerance, 0.0), tolerance_floor);
     options.integration.rtol = std::max(
@@ -1065,7 +1047,8 @@ inline Values constant_tesseroid_estimate(
     for (std::size_t k = 0; k < values.size(); ++k) {
         if ((requested_component_mask & (1u << k)) == 0)
             continue;
-        values[k] = estimate(static_cast<Component>(k), prism, point, options);
+        values[k] = estimate(static_cast<Component>(k), prism,
+                             Point{point.lat, 0.0, point.r}, options);
     }
     return values;
 }
@@ -1308,11 +1291,11 @@ inline Values point_estimate_configuration(
         if (!fine_grid && !crosses_hole &&
             std::min(std::abs(fixed - hole.lon1),
                      std::abs(fixed - hole.lon2)) <= g.dlon_deg * degree) {
-            Values fine{}, coarse{};
-            add_composite_gauss6(single, lat_a, lat_b,
-                                 switching_far_width, fine);
+            Values coarse{};
+            add_accurate_interval(
+                single, EdgeKind::Longitude, fixed, lat_a, lat_b, point,
+                g.lat_first_deg * degree, g.dlat_deg * degree, total);
             add_composite_gauss6(single, lat_a, lat_b, far_width, coarse);
-            accumulate_values(fine, total);
             add_scaled(coarse, -1.0, total);
         }
         if (fine_grid && !crosses_hole) {
@@ -1497,8 +1480,9 @@ inline HybridNearModel make_hybrid_near_model(
     const std::size_t nlon = std::max<std::size_t>(
         1, static_cast<std::size_t>(std::llround(
                2.0 * lon_half_width_deg / source_grid.dlon_deg)));
-    const double lon_first = observation_lon_deg - lon_half_width_deg +
-                             0.5 * source_grid.dlon_deg;
+    // Tile the near rectangle exactly, including fractional rows at the poles.
+    const double dlon = 2.0 * lon_half_width_deg / static_cast<double>(nlon);
+    const double lon_first = observation_lon_deg - lon_half_width_deg + 0.5 * dlon;
     const double lat_south = std::max(
         -90.0, observation_lat_deg - lat_half_width_deg);
     const double lat_north = std::min(
@@ -1507,17 +1491,18 @@ inline HybridNearModel make_hybrid_near_model(
     const std::size_t clipped_nlat = std::max<std::size_t>(
         1, static_cast<std::size_t>(std::llround(
                lat_span / source_grid.dlat_deg)));
-    const double lat_first = lat_south + 0.5 * source_grid.dlat_deg;
+    const double dlat = lat_span / static_cast<double>(clipped_nlat);
+    const double lat_first = lat_south + 0.5 * dlat;
 
     HybridNearModel model;
     model.grid.lon_first_deg = lon_first;
     model.grid.lon_last_deg = lon_first +
-        static_cast<double>(nlon - 1) * source_grid.dlon_deg;
+        static_cast<double>(nlon - 1) * dlon;
     model.grid.lat_first_deg = lat_first;
     model.grid.lat_last_deg = lat_first +
-        static_cast<double>(clipped_nlat - 1) * source_grid.dlat_deg;
-    model.grid.dlon_deg = source_grid.dlon_deg;
-    model.grid.dlat_deg = source_grid.dlat_deg;
+        static_cast<double>(clipped_nlat - 1) * dlat;
+    model.grid.dlon_deg = dlon;
+    model.grid.dlat_deg = dlat;
     model.grid.nlon = nlon;
     model.grid.nlat = clipped_nlat;
     model.grid.global_lon = false;
@@ -1527,10 +1512,9 @@ inline HybridNearModel make_hybrid_near_model(
     model.rho.resize(count);
     for (std::size_t i = 0; i < nlon; ++i) {
         const double lon = lon_first +
-            static_cast<double>(i) * source_grid.dlon_deg;
+            static_cast<double>(i) * dlon;
         for (std::size_t j = 0; j < clipped_nlat; ++j) {
-            const double lat = lat_first +
-                static_cast<double>(j) * source_grid.dlat_deg;
+            const double lat = lat_first + static_cast<double>(j) * dlat;
             const State state = point_state(
                 source_grid, source_r2, source_r1, source_rho, lon, lat);
             const std::size_t p = index(model.grid, i, j);
@@ -1540,14 +1524,10 @@ inline HybridNearModel make_hybrid_near_model(
         }
     }
     model.rectangle = {
-        (observation_lon_deg - lon_half_width_deg) * degree,
-        (observation_lon_deg + lon_half_width_deg) * degree,
-        lat_south * degree, lat_north * degree};
+        model.grid.lon_west_deg() * degree, model.grid.lon_east_deg() * degree,
+        model.grid.lat_south_deg() * degree, model.grid.lat_north_deg() * degree};
     return model;
 }
-
-using HybridSurfaceKernel =
-    double (*)(double, double, double, double, double, double);
 
 inline Values hybrid_far_area(
     const Grid& g, const std::vector<double>& r2,
@@ -1555,17 +1535,6 @@ inline Values hybrid_far_area(
     const Point& point, const AngularRectangle& near_rectangle,
     double absolute_tolerance, double relative_tolerance,
     std::uint32_t canonical_component_mask) {
-    static const std::array<HybridSurfaceKernel, 20> kernels{{
-        surfacekernel_detail::KV, surfacekernel_detail::KVx,
-        surfacekernel_detail::KVy, surfacekernel_detail::KVz,
-        surfacekernel_detail::KVxx, surfacekernel_detail::KVxy,
-        surfacekernel_detail::KVzx, surfacekernel_detail::KVyy,
-        surfacekernel_detail::KVzy, surfacekernel_detail::KVzz,
-        surfacekernel_detail::KVxxx, surfacekernel_detail::KVxxy,
-        surfacekernel_detail::KVxxz, surfacekernel_detail::KVyyx,
-        surfacekernel_detail::KVxyz, surfacekernel_detail::KVzzx,
-        surfacekernel_detail::KVyyy, surfacekernel_detail::KVyyz,
-        surfacekernel_detail::KVzzy, surfacekernel_detail::KVzzz}};
     const double observation_lat_deg = point.lat / degree;
     const double observation_lon_deg = point.lon / degree;
     const double west = near_rectangle.lon1 / degree;
@@ -1579,11 +1548,12 @@ inline Values hybrid_far_area(
         {{north, 90.0, domain_west, domain_east}},
         {{south, north, domain_west, west}},
         {{south, north, east, domain_east}}}};
+    const std::array<double, 4> radial_scale{{
+        point.r * point.r, point.r, 1.0, 1.0 / point.r}};
     Values result{};
     for (std::size_t k = 0; k < result.size(); ++k) {
         if ((canonical_component_mask & (1u << k)) == 0)
             continue;
-        const HybridSurfaceKernel kernel = kernels[k];
         auto function = [&](const Matrix14& lat, const Matrix14& lon) {
             return surfacekernel_detail::EvaluateSurfaceKernel(
                 r2, r1, rho, lat, lon, point.r,
@@ -1591,24 +1561,21 @@ inline Values hybrid_far_area(
                 g.lon_first_deg, g.lon_last_deg,
                 g.lat_first_deg, g.lat_last_deg,
                 g.dlon_deg, g.dlat_deg, west, east, south, north,
-                kernel);
+                k);
         };
-        double value = 0.0;
+        double value = 0.0,correction=0.0;
         for (const auto& rectangle : rectangles) {
             if (!(rectangle[1] > rectangle[0] &&
                   rectangle[3] > rectangle[2]))
                 continue;
-            Integral2Info info;
-            value += integral2t(
+            const double piece=integral2t(
                 function, rectangle[0], rectangle[1],
                 rectangle[2], rectangle[3], absolute_tolerance,
-                relative_tolerance, 500, &info);
+                relative_tolerance, 500);
+            detail::compensated_add(piece,value,correction);
         }
-        const std::size_t order =
-            k == 0 ? 0 : (k <= 3 ? 1 : (k <= 9 ? 2 : 3));
-        const std::array<double, 4> radial_scale{{
-            point.r * point.r, point.r, 1.0, 1.0 / point.r}};
-        result[k] = value * degree * degree * radial_scale[order];
+        const int order = component_order(static_cast<Component>(k));
+        result[k] = (value+correction) * degree * degree * radial_scale[order];
     }
     return result;
 }
@@ -1630,8 +1597,12 @@ inline Values point_estimate(
     HybridNearModel near = make_hybrid_near_model(
         g, r2, r1, rho, normalized_lon_deg, observation_lat_deg);
     Values result{};
-    if (near.grid.nlon == 1 && near.grid.nlat == 1) {
-        const State state{near.r2[0], near.r1[0], near.rho[0]};
+    auto uniform = [](const std::vector<double>& values) {
+        return std::all_of(values.begin() + 1, values.end(),
+                           [&](double value) { return value == values.front(); });
+    };
+    if (uniform(near.r2) && uniform(near.r1) && uniform(near.rho)) {
+        const State state{near.r2.front(), near.r1.front(), near.rho.front()};
         result = constant_tesseroid_estimate(
             near.rectangle, state, point,
             absolute_tolerance, relative_tolerance);

@@ -89,33 +89,6 @@ bool logical_scalar(const mxArray* value) {
                               : mxGetScalar(value) != 0.0;
 }
 
-Tesseroid::EstimateOptions make_options(double absolute_tolerance,
-                                        double relative_tolerance) {
-    Tesseroid::EstimateOptions options;
-    options.integration.atol = absolute_tolerance;
-    options.integration.rtol = relative_tolerance;
-    options.gravitational_constant = 1.0;
-    return options;
-}
-
-Tesseroid::Prism gravity_prism(const MatrixView& model, mwSize row) {
-    constexpr double degree = Tesseroid::PI / 180.0;
-    return Tesseroid::Prism{
-        degree * model(row, 0), degree * model(row, 1),
-        degree * model(row, 2), degree * model(row, 3),
-        model(row, 4), model(row, 5), model(row, 6)
-    };
-}
-
-Tesseroid::Point observation_point(const MatrixView& points, mwSize row) {
-    constexpr double degree = Tesseroid::PI / 180.0;
-    return Tesseroid::Point{
-        degree * points(row, 0),
-        Tesseroid::detail::normalize_longitude(degree * points(row, 1)),
-        points(row, 2)
-    };
-}
-
 struct Diagnostics {
     std::atomic<std::size_t> nonconverged{0};
     std::mutex mutex;
@@ -123,34 +96,34 @@ struct Diagnostics {
 
     void inspect(const std::vector<Tesseroid::EstimateInfo>& result,
                  mwSize point_index, mwSize model_index) {
-    for (const auto& item : result) {
-        if (!std::isfinite(item.value) || !std::isfinite(item.error)) {
-            std::ostringstream message;
-            message << "Non-finite result for point "
-                    << static_cast<unsigned long long>(point_index + 1)
-                    << ", tesseroid "
-                    << static_cast<unsigned long long>(model_index + 1)
-                    << ", component " << Tesseroid::component_name(item.component)
-                    << ". Estimated error=" << item.error
-                    << ", value=" << item.value << ".";
-            throw std::runtime_error(message.str());
-        }
-        if (!item.converged) {
-            std::ostringstream message;
-            message << "Point "
-                    << static_cast<unsigned long long>(point_index + 1)
-                    << ", tesseroid "
-                    << static_cast<unsigned long long>(model_index + 1)
-                    << ", component " << Tesseroid::component_name(item.component)
-                    << ": estimated error=" << item.error
-                    << ", value=" << item.value << ".";
-            nonconverged.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(mutex);
-            if (first_message.empty()) {
-                first_message = message.str();
+        for (const auto& item : result) {
+            if (!std::isfinite(item.value) || !std::isfinite(item.error)) {
+                std::ostringstream message;
+                message << "Non-finite result for point "
+                        << static_cast<unsigned long long>(point_index + 1)
+                        << ", tesseroid "
+                        << static_cast<unsigned long long>(model_index + 1)
+                        << ", component " << Tesseroid::component_name(item.component)
+                        << ". Estimated error=" << item.error
+                        << ", value=" << item.value << ".";
+                throw std::runtime_error(message.str());
+            }
+            if (!item.converged) {
+                std::ostringstream message;
+                message << "Point "
+                        << static_cast<unsigned long long>(point_index + 1)
+                        << ", tesseroid "
+                        << static_cast<unsigned long long>(model_index + 1)
+                        << ", component " << Tesseroid::component_name(item.component)
+                        << ": estimated error=" << item.error
+                        << ", value=" << item.value << ".";
+                nonconverged.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(mutex);
+                if (first_message.empty()) {
+                    first_message = message.str();
+                }
             }
         }
-    }
     }
 
     void warn_if_needed() const {
@@ -168,12 +141,14 @@ struct Diagnostics {
 std::array<double, 20> gravity_at_point(
     const MatrixView& model, const MatrixView& points, mwSize point_index,
     const Tesseroid::EstimateOptions& options, Diagnostics& diagnostics) {
-    const Tesseroid::Point point = observation_point(points, point_index);
+    const Tesseroid::Point point{points(point_index, 0), points(point_index, 1), points(point_index, 2)};
     std::array<double, 20> sum{};
     std::array<double, 20> correction{};
     for (mwSize model_index = 0; model_index < model.rows; ++model_index) {
-        const auto result = Tesseroid::estimate_all(
-            gravity_prism(model, model_index), point, options);
+        const Tesseroid::Prism prism{model(model_index, 0), model(model_index, 1),
+            model(model_index, 2), model(model_index, 3), model(model_index, 4),
+            model(model_index, 5), model(model_index, 6)};
+        const auto result = Tesseroid::estimate_all_degrees(prism, point, options);
         diagnostics.inspect(result, point_index, model_index);
         for (std::size_t component = 0; component < sum.size(); ++component) {
             Tesseroid::detail::compensated_add(
@@ -292,7 +267,7 @@ MEXFUNCTION_LINKAGE void mexFunction(int output_count, mxArray* output[],
         const double absolute_tolerance = nonnegative_scalar(input[3], "AT");
         const double relative_tolerance = nonnegative_scalar(input[4], "RT");
         const bool parallel = logical_scalar(input[5]);
-        const auto options = make_options(absolute_tolerance, relative_tolerance);
+        const auto options = Tesseroid::work_detail::options(absolute_tolerance, relative_tolerance);
 
         if (mode == "gravity") {
             const MatrixView model =

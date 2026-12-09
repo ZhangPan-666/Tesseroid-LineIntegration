@@ -15,7 +15,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-icx-cl /nologo /O2 /std:c++17 /EHsc /MD /Qopenmp ^
+icx-cl /nologo /O2 /fp:precise /std:c++17 /EHsc /MD /Qopenmp ^
     /DMATLAB_MEX_FILE /DMW_NEEDS_VERSION_H ^
     /I"%TLI_MATLAB_ROOT%\extern\include" /I"%CPP_DIR%" ^
     /c "%FUNCTIONS_DIR%tli_lineintegration_mex.cpp" ^

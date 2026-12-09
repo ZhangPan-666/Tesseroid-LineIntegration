@@ -24,8 +24,6 @@ struct IntegralOptions {
     double rtol = 1.0e-10;
     std::size_t max_evaluations = 200000;
     std::size_t max_intervals = 10000;
-    // GK21 is advantageous for nearby or structured kernels; callers may
-    // select it per integral while retaining GK15 for inexpensive far fields.
     bool use_gk21 = false;
 };
 
@@ -182,9 +180,6 @@ inline std::size_t scalar_rule_cost(bool use_gk21){
 
 } // namespace detail
 
-// Adaptive Gauss--Kronrod 7/15.  The accepted global tolerance is
-// max(atol, rtol*abs(I), 50*epsilon*integral(abs(f))), matching the
-// manuscript's absolute, relative, and attainable-roundoff stopping rule.
 template <class F>
 inline double integral(const F& f, double a, double b,
                             const IntegralOptions& options = {},

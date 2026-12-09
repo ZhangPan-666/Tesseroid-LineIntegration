@@ -1,0 +1,185 @@
+#!/bin/bash
+#SBATCH --job-name=TLI_RTT4
+#SBATCH --partition=cpu
+#SBATCH --nodes=40
+#SBATCH --ntasks=1800
+#SBATCH --ntasks-per-node=45
+#SBATCH --cpus-per-task=1
+#SBATCH --time=02:00:00
+#SBATCH --chdir=/home/jxzhang2024/TLI
+#SBATCH --output=/home/jxzhang2024/TLI/TLI_RTT4.out
+#SBATCH --error=/home/jxzhang2024/TLI/TLI_RTT4.err
+#SBATCH --open-mode=truncate
+
+set -euo pipefail
+export LC_ALL=C MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+mode=${1:-smoke}
+alternative=${2:-staggered}
+if (( $# > 2 )) || [[ $mode != smoke && $mode != full ]] || [[ $alternative != staggered && $alternative != dynamic ]]; then
+    echo 'Usage: sbatch run.pbs [smoke|full] [staggered|dynamic]' >&2
+    exit 1
+fi
+ranks=${SLURM_NTASKS:?Missing Slurm allocation}
+root=$PWD
+out="$root/Results_RT4/${SLURM_JOB_ID:?Missing Slurm job ID}"
+mkdir -p -- "$out"
+exec 9>"$out/.lock"
+flock -n 9 || exit 1
+tmp=$(mktemp -d -- "$out/.work-XXXXXXXX")
+verdict="$out/Verdict.txt"
+timings="$out/Timings.csv"
+diagnostics="$out/Diagnostics.txt"
+scheduling="$out/Scheduling.tsv"
+stage=setup
+printf 'mode=%s\ncomparison=static/%s\nranks=%s\nnodes=%s\n' "$mode" "$alternative" "$ranks" "${SLURM_JOB_NODELIST:-}" > "$verdict"
+printf 'phase,pair,order,grid_deg,mpi_ranks,points,program_seconds,wall_seconds,output_sha256,schedule\n' > "$timings"
+printf 'phase\tpair\tgrid_deg\tstatic_s\t%s_s\tsaved_s\tspeedup\tstatic_wall_s\t%s_wall_s\tmin_worker_points\tmax_worker_points\tmax_reassign_wait_s\tmax_end_queue_s\n' "$alternative" "$alternative" > "$scheduling"
+: > "$diagnostics"
+finish() {
+    local code=$?
+    printf 'last_stage=%s\nexit_status=%s\n' "$stage" "$code" >> "$verdict"
+    rm -rf -- "$tmp"
+}
+trap finish EXIT
+
+sha256sum --check --quiet --strict Cluster_RT4.sha256
+if ! command -v mpiicpc >/dev/null; then
+    set +u
+    source /opt/intel/bin/compilervars.sh intel64
+    set -u
+fi
+mpiicpc --version > "$out/Compiler.txt"
+for program in check-rtt2 Work1_MassShellIntegrationMPI validate_output; do
+    mpiicpc -O2 -std=c++17 -fp-model strict -no-ftz -DTLI_ENABLE_MPI "$program.cpp" -o "$tmp/$program"
+done
+launcher=(srun "--mpi=${SLURM_MPI_TYPE:-pmi2}" "--ntasks=$ranks" --cpus-per-task=1 --cpu-bind=cores --kill-on-bad-exit=1)
+stage=communication
+echo "Testing result collection and timing on $ranks ranks"
+timeout -k 30s 300s "${launcher[@]}" "$tmp/check-rtt2" 2>&1 | tee "$out/Communication.log"
+for count in 3 241001; do
+    grep -Fxq "Verified $count points, 20 components, $ranks ranks, maximum time" "$out/Communication.log"
+done
+echo 'communication=PASS' | tee -a "$verdict"
+
+stage="${alternative}_communication"
+check_points=241001
+if [[ $alternative == dynamic ]]; then check_points=7201; fi
+communication_log="$out/${alternative^}Communication.log"
+timeout -k 30s 180s "${launcher[@]}" "$tmp/check-rtt2" "$alternative" 2>&1 | tee "$communication_log"
+for count in 3 "$check_points"; do
+    grep -Fxq "Verified $count points, 20 components, $ranks ranks, maximum time" "$communication_log"
+done
+echo "${stage}=PASS" | tee -a "$verdict"
+
+stage=prepare_sample
+sample_points=7200
+full_points=241001
+sample="$root/observations_7200.bin"
+read -r actual_points < <(od -An -td4 -N4 -- "$sample")
+[[ $actual_points == "$sample_points" && $(stat -c %s -- "$sample") == $((4 + 24*sample_points)) ]]
+for grid in 0.1 0.05; do
+    { head -c "-$((4 + 24*full_points))" -- "$root/MSIG_${grid}.ForPar"; cat -- "$sample"; } > "$tmp/sample-${grid}.ForPar"
+done
+
+benchmark() {
+    local phase=$1 pair=$2 order=$3 grid=$4 points=$5 limit=$6 input=$7 schedule=$8
+    local start end seconds wall digest
+    stage="$phase-$schedule-pair$pair-$grid"
+    local log="$out/$stage.log" first="$out/$phase-${grid}deg.dat"
+    ln -sfn -- "$input" "$tmp/MSIG.ForPar"
+    rm -f -- "$tmp/ResultG.dat" "$tmp/Points.tsv" "$tmp/Ranks.tsv"
+    printf 'START %s | %s points | %s ranks\n' "$stage" "$points" "$ranks"
+    start=$(date +%s%N)
+    (cd -- "$tmp" && timeout -k 30s "$limit" "${launcher[@]}" "$tmp/Work1_MassShellIntegrationMPI" "$schedule") 2>&1 | tee "$log"
+    end=$(date +%s%N)
+    seconds=$("$tmp/validate_output" all20 "$points" "$tmp/ResultG.dat" "$input" "$log")
+    awk -v t="$seconds" 'BEGIN {exit !(t > 0)}'
+    mv -- "$tmp/Points.tsv" "$out/$stage.Points.tsv"
+    mv -- "$tmp/Ranks.tsv" "$out/$stage.Ranks.tsv"
+    if [[ $pair == 1 && $schedule == static ]]; then
+        mv -f -- "$tmp/ResultG.dat" "$first"
+    else
+        cmp -- "$first" "$tmp/ResultG.dat"
+    fi
+    digest=$(sha256sum -- "$first")
+    wall=$(awk -v ms="$(((end-start)/1000000))" 'BEGIN {printf "%.3f", ms/1000}')
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$phase" "$pair" "$order" "$grid" "$ranks" "$points" "$seconds" "$wall" "${digest%% *}" "$schedule" >> "$timings"
+}
+
+for phase in sample full; do
+    if [[ $phase == full && $mode != full ]]; then break; fi
+    points_in_phase=$sample_points
+    limit=25m
+    if [[ $phase == full ]]; then points_in_phase=$full_points; limit=3h; fi
+    for pair in 1 2; do
+        grids=(0.1 0.05)
+        schedules=(static "$alternative")
+        if (( pair == 2 )); then grids=(0.05 0.1); schedules=("$alternative" static); fi
+        order=0
+        for grid in "${grids[@]}"; do
+            input="$tmp/sample-${grid}.ForPar"
+            if [[ $phase == full ]]; then input="$root/MSIG_${grid}.ForPar"; fi
+            for schedule in "${schedules[@]}"; do
+                order=$((order+1))
+                benchmark "$phase" "$pair" "$order" "$grid" "$points_in_phase" "$limit" "$input" "$schedule"
+            done
+        done
+        stage="$phase-pair$pair-diagnostics"
+        for schedule in static "$alternative"; do
+            prefix="$out/$phase-$schedule-pair$pair"
+            paste "$prefix-0.1.Points.tsv" "$prefix-0.05.Points.tsv" |
+                awk -v ranks="$ranks" -v points="$points_in_phase" -v phase="$phase" -v pair="$pair" \
+                    -v schedule="$schedule" -v verdict="$verdict" -f "$root/compare_profiles.awk" \
+                    "$timings" "$prefix-0.1.Ranks.tsv" "$prefix-0.05.Ranks.tsv" - >> "$diagnostics"
+            printf '%s_%s_pair%d_diagnostics=PASS\n' "$phase" "$schedule" "$pair" | tee -a "$verdict"
+        done
+        for grid in 0.1 0.05; do
+            awk -v p="$phase" -v q="$pair" -v g="$grid" -v ranks="$ranks" -v alt="$alternative" '
+                FILENAME==ARGV[1] {
+                    split($0,t,",")
+                    if (t[1]==p && t[2]==q && t[4]==g) {sec[t[10]]=t[7]; wall[t[10]]=t[8]}
+                    next
+                }
+                FNR==1 || (alt=="dynamic" && $1==0 && ranks>1) {next}
+                {if (!nw || $4<lo) lo=$4; if (!nw || $4>hi) hi=$4
+                 if ($13>req) req=$13; if ($14>tail) tail=$14; nw++}
+                END {
+                    if (nw!=ranks-(alt=="dynamic" && ranks>1) || sec["static"]<=0 || sec[alt]<=0) exit 1
+                    printf "%s\t%d\t%s\t%.6f\t%.6f\t%.6f\t%.4f\t%.3f\t%.3f\t%d\t%d\t%.6f\t%.6f\n",
+                        p,q,g,sec["static"],sec[alt],sec["static"]-sec[alt],
+                        sec["static"]/sec[alt],wall["static"],wall[alt],lo,hi,req,tail
+                }' "$timings" "$out/$phase-$alternative-pair$pair-$grid.Ranks.tsv" >> "$scheduling"
+        done
+    done
+    stage="$phase-verdict"
+    for schedule in static "$alternative"; do
+        label="$phase"
+        if [[ $schedule != static ]]; then label="${phase}_${schedule}"; fi
+        awk -F= -v p="$label" '
+          $1 ~ ("^" p "_pair[12]_(largest_term|grid.*_slowest_compute)$") {
+              key=$1; sub("^" p "_pair[12]_", "", key)
+              if (index($1,p "_pair1_")==1) first[key]=$2; else second[key]=$2
+          }
+          END {for (key in first)
+              printf "%s %s | pair1=%s pair2=%s repeat=%s\n",p,key,first[key],second[key],first[key]==second[key] ? "yes" : "no"
+          }' "$verdict" >> "$diagnostics"
+        awk -F, -v phase="$phase" -v label="$label" -v schedule="$schedule" '
+          $1==phase && $10==schedule {t[$2,$4]=$7}
+          END {
+            for (i=1; i<=2; ++i) {
+                coarse=t[i,"0.1"]+0; fine=t[i,"0.05"]+0
+                if (coarse<=0 || fine<=0) exit 1
+                printf "%s_pair%d_ratio=%.6f\n", label,i,fine/coarse
+                slower+=(fine>coarse); faster+=(fine<coarse)
+            }
+            printf "%s_order=%s\n",label,slower==2 ? "SUPPORTED" : faster==2 ? "REVERSED" : "INCONCLUSIVE"
+          }' "$timings" | tee -a "$verdict"
+    done
+    awk -v p="$phase" -v alt="$alternative" '$1==p {n[$3]++; wins[$3]+=($4+0>$5+0); losses[$3]+=($4+0<$5+0)}
+      END {for (g in n) {
+        if (n[g]!=2) exit 1
+        printf "%s_grid%s_%s=%s\n",p,g,alt,wins[g]==2 ? "FASTER_TWICE" : losses[g]==2 ? "SLOWER_TWICE" : "INCONCLUSIVE"
+      }}' "$scheduling" | tee -a "$verdict"
+done
+stage=complete
+echo "Completed both pairs. Results: $out"

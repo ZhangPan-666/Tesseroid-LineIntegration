@@ -1,73 +1,22 @@
-// TLI (line-integration) MPI runtime benchmark for a single spherical prism.
-//
-// Model: the 1 km-above-surface case in "Validation by using Laplace's
-// equation" (Test No. 8 in the manuscript)
-//   latitude  [30, 50] deg
-//   longitude [110, 130] deg
-//   radius    [RE - 30 km, RE]
-// Default observation radius: RE + 1 km (above the tesseroid).
-//
-// This is the TLI port of the original tesseroid RunTimeTest1 benchmark
-// Differences from the original surface-quadrature version:
-//   * Each component is evaluated once per point through
-//     Tesseroid::estimate(...): the gauge-optimized line-integration kernel
-//     with its own projection-split adaptive Gauss--Kronrod quadrature.
-//   * The shell-minus-surroundings branch used by the original for points
-//     inside the angular projection is not needed: the line-integration
-//     representation treats interior, exterior, and polar-axis points
-//     uniformly and carries the correct Poisson trace automatically.
-//   * No Eigen dependency is required.
-//
-// The output CSV keeps the exact column layout of the original benchmark so
-// that Summarize_RuntimeTest.m can be reused unchanged:
-//   point_index, longitude_deg, latitude_deg, observation_height_m, radius_m,
-//   inside_angular_bounds, distance_to_nearest_angular_boundary_deg,
-//   <20 x component>_mean_s, all_components_mean_s, checksum
-//
-// Build example (TLI headers must be on the include path):
-//   mpiicpx -O2 -std=c++17 -I. Test_RuntimeTest.cpp -o Test_RuntimeTest
-//
-// Run example:
-//   mpirun -np 1800 ./Test_RuntimeTest
-//
-// NOTE: TLI evaluates every component with its own projection-split adaptive
-// integration, so the all-components workload is about 20x one component.
-// For a quick smoke test reduce the grid step
-// or the timed repetitions below.
-
 #include <mpi.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "_TLI_estimate.h"
-#include "_TLI_integralkernel.h"
-#include "_integral.h"
+#include "_mpi_progress.h"
 
 namespace
 {
 
-// --------------------------- User parameters ---------------------------
-
 constexpr double EARTH_RADIUS_M = 6371200.0;
-// Height relative to EARTH_RADIUS_M. It may be positive, zero, or negative.
-// Manuscript cases:
-//   Test No. 8:  +1000 m
-//   Test No. 9: -31000 m
-//   Test No. 10: -15000 m
-// Default runtime example:
-//   1 km above the outer surface: +1000 m
 constexpr double OBSERVATION_HEIGHT_M = 1000.0;
 
 constexpr double PRISM_LAT_MIN_DEG = 30.0;
@@ -78,8 +27,6 @@ constexpr double PRISM_R_MIN_M = EARTH_RADIUS_M - 30000.0;
 constexpr double PRISM_R_MAX_M = EARTH_RADIUS_M;
 constexpr double PRISM_DENSITY = 2670.0;
 
-// Runtime-test grid over the manuscript's Laplace/Poisson validation domain.
-// A 0.1-degree spacing gives 401 x 401 = 160801 points.
 constexpr double GRID_LAT_MIN_DEG = 20.05;
 constexpr double GRID_LAT_MAX_DEG = 60.05;
 constexpr double GRID_LAT_STEP_DEG = 0.1;
@@ -93,20 +40,13 @@ constexpr int TIMED_REPETITIONS = 10;
 constexpr double ABS_TOL = 1.0e-16;
 constexpr double REL_TOL = 1.0e-16;
 
-// The runtime is geometry/kernel-dominated; the value of G only scales the
-// checksum, not the measured time.  TLI is length-unit invariant.
 constexpr double MODEL_GRAVITATIONAL_CONSTANT = 1.0;
 
 constexpr const char* OUTPUT_FILE =
     "RuntimeTest_LaplacePoisson_HeightPlus1km.csv";
 
-// ----------------------------------------------------------------------
-
 constexpr int COMPONENT_COUNT = 20;
 
-// Work-compatible component labels in the original Result_TFG.dat order.
-// TLI's component(name) maps the symmetric aliases (Vzx->Vxz, Vzy->Vyz,
-// Vyyx->Vxyy, Vzzx->Vxzz, Vzzy->Vyzz) to the canonical tensor order.
 const std::array<const char*, COMPONENT_COUNT> COMPONENT_NAMES = {
     "V",
     "Vx", "Vy", "Vz",
@@ -132,14 +72,6 @@ struct RuntimeRecord
     double allComponentsMeanSeconds = 0.0;
     double checksum = 0.0;
 };
-
-void synchronizedProgress(int rank, const std::string& message)
-{
-    MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) {
-        std::cout << "[all ranks] " << message << '\n' << std::flush;
-    }
-}
 
 void mpiDistribute(int total, std::vector<int>& counts,
                    std::vector<int>& displacements)
@@ -168,7 +100,6 @@ std::vector<double> makeAxis(double begin, double end, double step)
     return axis;
 }
 
-// Evaluate one gravitational component with the TLI line-integration kernel.
 double evaluateOneComponent(
     const char* componentName,
     double latitude,
@@ -304,20 +235,23 @@ void writeCsv(
                << ',' << gathered[offset + COMPONENT_COUNT + 1]
                << '\n';
     }
+    output.close();
+    if (!output)
+        throw std::runtime_error(std::string("Cannot write output file: ") + OUTPUT_FILE);
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    MPI_Init(&argc, &argv);
+    if (MPI_Init(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    Tesseroid::mpi::check(MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN), "MPI error handler");
 
     int rank = 0;
     int processCount = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &processCount);
-
-    int exitCode = 0;
 
     try {
         const std::vector<double> latitudes =
@@ -347,8 +281,7 @@ int main(int argc, char** argv)
         if (rank == 0) {
             std::cout
                 << "TLI line-integration runtime benchmark\n"
-                << "Laplace/Poisson validation case 1 "
-                   "(manuscript Test No. 8, height +1 km)\n"
+                << "Manuscript Test 12, observation height +1 km\n"
                 << "MPI processes: " << processCount << '\n'
                 << "Grid points: " << points.size()
                 << " (" << longitudes.size() << " longitude x "
@@ -362,7 +295,8 @@ int main(int argc, char** argv)
                 << "Output: " << OUTPUT_FILE << "\n\n";
         }
 
-        synchronizedProgress(rank, "initial synchronization complete; starting local benchmark");
+        Tesseroid::MpiProgress progress(static_cast<int>(points.size()), rank, processCount);
+        Tesseroid::mpi::check(MPI_Barrier(MPI_COMM_WORLD), "start timing");
         const double benchmarkStart = MPI_Wtime();
 
         for (int localIndex = 0; localIndex < localCount; ++localIndex) {
@@ -378,9 +312,11 @@ int main(int argc, char** argv)
             localResults[offset + COMPONENT_COUNT] =
                 record.allComponentsMeanSeconds;
             localResults[offset + COMPONENT_COUNT + 1] = record.checksum;
+            progress.update(localIndex + 1);
         }
 
         const double localElapsed = MPI_Wtime() - benchmarkStart;
+        progress.finish(localCount);
 
         std::vector<int> resultCounts(processCount, 0);
         std::vector<int> resultDisplacements(processCount, 0);
@@ -390,51 +326,40 @@ int main(int argc, char** argv)
                 displacements[source] * valuesPerPoint;
         }
 
-        synchronizedProgress(rank, "local benchmark complete; entering MPI_Gatherv");
+        Tesseroid::mpi::stage(rank, "gathering benchmark results");
 
         std::vector<double> gatheredResults;
         if (rank == 0) {
             gatheredResults.resize(points.size() * valuesPerPoint);
         }
 
-        MPI_Gatherv(
+        Tesseroid::mpi::gather(
             localResults.data(),
             resultCounts[rank],
             MPI_DOUBLE,
             rank == 0 ? gatheredResults.data() : nullptr,
             resultCounts.data(),
             resultDisplacements.data(),
-            MPI_DOUBLE,
-            0,
-            MPI_COMM_WORLD);
+            "benchmark result gather");
 
-        double maximumElapsed = 0.0;
-        MPI_Reduce(
-            &localElapsed,
-            &maximumElapsed,
-            1,
-            MPI_DOUBLE,
-            MPI_MAX,
-            0,
-            MPI_COMM_WORLD);
-
-        synchronizedProgress(rank, "MPI_Gatherv and MPI_Reduce complete");
+        const double maximumElapsed = Tesseroid::mpi::maximum_elapsed(localElapsed, rank, processCount);
 
         if (rank == 0) {
             std::cout << "[rank 0] writing CSV\n" << std::flush;
             writeCsv(points, gatheredResults, valuesPerPoint);
             std::cout << "\nBenchmark completed in "
                       << maximumElapsed
-                      << " s (maximum rank computation time).\n"
+                      << " s (maximum rank benchmark time).\n"
                       << "CSV written to " << OUTPUT_FILE << '\n'
                       << std::flush;
         }
 
-        synchronizedProgress(rank, "CSV output complete; entering MPI_Finalize");
+        Tesseroid::mpi::stage(rank, "finalizing MPI");
     }
     catch (const std::exception& error) {
         std::cerr << "Rank " << rank << " error: " << error.what() << '\n';
-        exitCode = 1;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        return 1;
     }
 
     MPI_Finalize();
@@ -442,5 +367,5 @@ int main(int argc, char** argv)
     if (rank == 0) {
         std::cout << "finished MPI_Finalize\n" << std::flush;
     }
-    return exitCode;
+    return 0;
 }

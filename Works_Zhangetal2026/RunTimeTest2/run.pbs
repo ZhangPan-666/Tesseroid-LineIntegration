@@ -1,0 +1,214 @@
+#!/bin/bash
+#SBATCH --job-name=TLI_RuntimeTest2
+#SBATCH --partition=cpu
+#SBATCH --nodes=40
+#SBATCH --ntasks=1800
+#SBATCH --ntasks-per-node=45
+#SBATCH --cpus-per-task=1
+#SBATCH --time=3-00:00:00
+#SBATCH --chdir=/home/jxzhang2024/TLI
+#SBATCH --output=/home/jxzhang2024/TLI/TLI_RuntimeTest2.out
+#SBATCH --error=/home/jxzhang2024/TLI/TLI_RuntimeTest2.err
+#SBATCH --open-mode=truncate
+
+set -euo pipefail
+: "${SLURM_NTASKS:?Missing Slurm task allocation}"
+export LC_ALL=C MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PROFILE=${PROFILE:-intel} SLURM_MPI_TYPE=${SLURM_MPI_TYPE:-pmi2}
+
+case "$PROFILE" in
+    intel)
+        if ! command -v mpiicpc >/dev/null; then
+            set +u
+            source /opt/intel/bin/compilervars.sh intel64
+            set -u
+        fi
+        ;;
+    intel-llvm)
+        if ! command -v mpiicpx >/dev/null; then
+            set +u
+            source /opt/intel/oneapi/setvars.sh
+            set -u
+        fi
+        ;;
+    gnu) ;;
+    *) echo "Invalid PROFILE: $PROFILE" >&2; exit 2 ;;
+esac
+
+
+root=$PWD
+ranks=${SLURM_NTASKS:?Missing Slurm task allocation}
+job_id=${SLURM_JOB_ID:?Missing Slurm job ID}
+results=Results_RT2
+spacings=(10 5 2 1 0.5 0.25 0.1 0.05)
+if (( $# )); then
+    [[ $# == 1 && $1 == compare ]] || { echo 'Usage: sbatch run.pbs [compare]' >&2; exit 2; }
+    results=Results_RT2_compare
+    spacings=(0.1 0.05)
+fi
+manifest=Cluster_RT2.sha256
+state="$results/.state"
+bin="$root/$results/.bin"
+job_log="$results/logs/$job_id"
+launcher=(srun "--mpi=$SLURM_MPI_TYPE" "--ntasks=$ranks" --cpus-per-task=1 --cpu-bind=cores)
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+cluster_case() {
+    printf 'T%s_%s_%s|%s|%s|%s|%s|%s|%s|%s\n' "$1" "${2:-1km}" "$3" "$@"
+}
+
+write_summaries() {
+    local record target
+    local summary="$results/RuntimeSummary.csv"
+    {
+        printf 'test,spacing_deg,mode,status,points,ranks,program_seconds,wall_seconds,job_id,input,output,sha256,log,error\n'
+        for record in "${records[@]}"; do
+            if [[ -f $record ]]; then cat -- "$record"; fi
+        done
+    } > "$summary.tmp"
+    mv -f -- "$summary.tmp" "$summary"
+
+    if [[ $results == Results_RT2_compare ]]; then return 0; fi
+    target="$results/RunTimeRecord.m"
+    if awk -F, -v wanted="${#records[@]}" '
+        $4 == "OK" {
+            if (!($2 in times)) order[++groups] = $2
+            times[$2] = times[$2] sprintf(" %.6f", $7)
+            ++complete
+        }
+        END {
+            if (wanted == 0 || complete != wanted) exit 1
+            print "RunTime = ["
+            for (i = 1; i <= groups; ++i)
+                printf "    %s%s%s\n", order[i], times[order[i]], (i < groups ? ";" : "")
+            print "];"
+        }
+    ' "$summary" > "$target.tmp"; then
+        mv -f -- "$target.tmp" "$target"
+    else
+        rm -f -- "$target.tmp" "$target"
+    fi
+}
+
+run_case() {
+    local key test spacing mode program points input output
+    IFS='|' read -r key test spacing mode program points input output <<< "$1"
+    local logfile="$job_log/$key.log"
+    local target="$results/$output" status=FAILED reason= program_seconds= checksum=
+    local model= expected=$output scratch start elapsed wall temporary launch_status
+    scratch=$(mktemp -d -- "$results/.$key-XXXXXXXX")
+    start=$(date +%s%N)
+    log "START $key (case $2/${#records[@]})"
+
+    if [[ -n $input ]]; then
+        model="$root/$input"
+        case "$mode" in
+            all20|vz) ln -s -- "$model" "$scratch/MSIG.ForPar"; expected=ResultG.dat ;;
+            all10|vector) ln -s -- "$model" "$scratch/MSIM.ForPar"; expected=ResultM.dat ;;
+        esac
+    fi
+
+    if (cd -- "$scratch" && "${launcher[@]}" "$bin/$program") 2>&1 | tee "$logfile"; then
+        if program_seconds=$("$bin/validate_output" "$mode" "$points" "$scratch/$expected" "$model" "$logfile" 2>> "$logfile"); then
+            if checksum=$(sha256sum -- "$scratch/$expected") && mv -f -- "$scratch/$expected" "$target"; then
+                checksum=${checksum%% *}
+                status=OK
+            else
+                reason='Could not publish verified output'
+            fi
+        else
+            reason='Output or timing verification failed'
+        fi
+    else
+        launch_status=${PIPESTATUS[0]}
+        if (( launch_status )); then
+            reason="srun exit status $launch_status"
+        else
+            reason="Could not write case log"
+        fi
+    fi
+
+    elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+    printf -v wall '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
+    rm -rf -- "$scratch"
+    if [[ $status != OK ]]; then
+        (( failures += 1 ))
+        target= program_seconds= checksum=
+    fi
+    temporary="$state/$key.csv.tmp"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+        "$test" "$spacing" "$mode" "$status" "$points" "$ranks" "$program_seconds" "$wall" \
+        "$job_id" "$input" "$target" "$checksum" "$logfile" "$reason" > "$temporary"
+    mv -f -- "$temporary" "$state/$key.csv"
+    log "$status $key ($wall s)${reason:+ $reason}"
+}
+
+mkdir -p -- "$state" "$job_log"
+exec 9> "$results/.lock"
+flock -n 9 || { echo 'A job already owns this result directory.' >&2; exit 1; }
+sha256sum --check --strict --quiet "$manifest"
+compiler=$(make --no-print-directory -s "PROFILE=$PROFILE" compiler)
+signature=$(sha256sum "$manifest")
+{
+    printf 'package_sha256=%s\nranks=%s\nnodes=%s\ntasks_per_node=%s\nthreads_per_rank=1\ncpu_bind=cores\nprofile=%s\nmpi=%s\n' \
+        "${signature%% *}" "$ranks" "${SLURM_JOB_NUM_NODES:-}" "${SLURM_TASKS_PER_NODE:-}" "$PROFILE" "$SLURM_MPI_TYPE"
+    printf 'compiler=\n%s\n' "$compiler"
+} > "$job_log/RunConfig.txt"
+if ! cmp -s -- "$job_log/RunConfig.txt" "$results/RunConfig.txt"; then
+    for record in "$state"/*.csv; do
+        if [[ -f $record ]] && awk -F, '$4 == "OK" { found = 1 } END { exit !found }' "$record"; then
+            echo 'Completed results belong to a different package or allocation. Use a fresh results directory.' >&2
+            exit 1
+        fi
+    done
+    cp -- "$job_log/RunConfig.txt" "$results/RunConfig.txt.tmp"
+    mv -f -- "$results/RunConfig.txt.tmp" "$results/RunConfig.txt"
+fi
+printf 'job_id=%s\nnode_list=%s\nstarted_utc=%s\n' \
+    "$job_id" "${SLURM_JOB_NODELIST:-}" "$(date -u +%FT%TZ)" > "$job_log/Job.txt"
+log "MPI $ranks ranks | srun --mpi=$SLURM_MPI_TYPE --cpu-bind=cores | asynchronous progress"
+{
+    for spacing in "${spacings[@]}"; do
+        model="MSIG_${spacing}.ForPar"
+        cluster_case 13 "$spacing" all20 Work1_MassShellIntegrationMPI 241001 "$model" "Results20G_${spacing}Degree.dat"
+        if [[ $results == Results_RT2_compare ]]; then continue; fi
+        cluster_case 13 "$spacing" vz Work2_MassShellIntegrationVzMPI 241001 "$model" "ResultsVz_${spacing}Degree.dat"
+    done
+} > "$job_log/Plan.txt"
+
+records=() pending=()
+while IFS= read -r entry; do
+    IFS='|' read -r key test spacing mode program points input output <<< "$entry"
+    record="$state/$key.csv"
+    records+=("$record")
+    if [[ -f $record ]]; then
+        IFS=, read -r _ _ _ status _ _ _ _ _ _ saved checksum _ _ < "$record"
+        if [[ $status == OK && $saved == "$results/$output" && $checksum =~ ^[0-9a-f]{64}$ ]] &&
+                printf '%s  %s\n' "$checksum" "$saved" | sha256sum --check --status; then
+            log "SKIP $key"
+            continue
+        fi
+        rm -f -- "$record"
+    fi
+    pending+=("$entry")
+done < "$job_log/Plan.txt"
+
+write_summaries
+if (( ${#pending[@]} )); then
+    if ! make --no-print-directory -B "PROFILE=$PROFILE" "BIN=$results/.bin" > "$job_log/build.log" 2>&1; then
+        cat -- "$job_log/build.log" >&2
+        exit 1
+    fi
+    sha256sum -- "$bin"/* > "$job_log/Executables.sha256"
+fi
+
+failures=0
+case_number=$(( ${#records[@]} - ${#pending[@]} ))
+for entry in "${pending[@]}"; do
+    (( case_number += 1 ))
+    run_case "$entry" "$case_number"
+    write_summaries
+done
+log "$(( ${#records[@]} - failures )) of ${#records[@]} cases complete. $results/RuntimeSummary.csv"
+(( failures == 0 ))

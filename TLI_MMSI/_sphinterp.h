@@ -37,10 +37,21 @@ inline bool InWrappedLonInterval(double lon, double Lon0s, double Lon0e) {
     }
 }
 
-template <std::size_t R = 14, std::size_t C = 14>
+inline double latitude_fraction(double lat,double first,double step) {
+    constexpr double degree=0.017453292519943295769;
+    const double half=0.5*step,offset=0.5*(lat-first);
+    const double gap=90.0-std::abs(first),sign=first>=0.0 ? -1.0 : 1.0;
+    return (std::sin(offset*degree)/std::sin(half*degree))*
+           (std::sin((gap+sign*offset)*degree)/std::sin((gap+sign*half)*degree));
+}
+
+inline double sample(const std::vector<double>& field,std::size_t index) { return field[index]; }
+template<class Field> inline double sample(const Field& field,std::size_t index) { return field(index); }
+
+template <std::size_t R = 14, std::size_t C = 14,class A,class B,class D>
 inline void SphBilinearInterp(const double Lons, const double Lone, const double Lats, const double Late,
-                              const double dLon, const double dLat, const std::vector<double>& F1,
-                              const std::vector<double>& F2, const std::vector<double>& F3,
+                              const double dLon, const double dLat, const A& F1,
+                              const B& F2, const D& F3,
                               const Tesseroid::FixedMatrix<R, C>& LonQ,
                               const Tesseroid::FixedMatrix<R, C>& LatQ,
                               const double Lon0s, const double Lon0e, const double Lat0s, const double Lat0e,
@@ -54,8 +65,6 @@ inline void SphBilinearInterp(const double Lons, const double Lone, const double
     O2.fill(0.0);
     O3.fill(0.0);
 
-    const double pi = 4.0 * std::atan(1.0);
-    const double deg2rad = pi / 180.0;
 
     for (std::size_t i = 0; i < R; ++i) {
         for (std::size_t j = 0; j < C; ++j) {
@@ -80,9 +89,9 @@ inline void SphBilinearInterp(const double Lons, const double Lone, const double
 
                 const long long idx = (k0 - 1) * NumLat + l0 - 1;
 
-                O1(i, j) = F1[idx];
-                O2(i, j) = F2[idx];
-                O3(i, j) = F3[idx];
+                O1(i, j) = sample(F1,idx);
+                O2(i, j) = sample(F2,idx);
+                O3(i, j) = sample(F3,idx);
                 continue;
             }
 
@@ -91,74 +100,23 @@ inline void SphBilinearInterp(const double Lons, const double Lone, const double
             long long l = static_cast<long long>(std::floor((lat0 - Lats) / dLat + epsIndex)) + 1;
             long long k = static_cast<long long>(std::floor((lon0 - Lons) / dLon + epsIndex)) + 1;
 
-            l = clamp_value(l, 1LL, NumLat - 1);
-            k = clamp_value(k, 1LL, NumLon - 1);
+            l = clamp_value(l, 1LL, std::max(1LL,NumLat - 1));
+            k = clamp_value(k, 1LL, std::max(1LL,NumLon - 1));
 
             const double lat1 = Lats + (l - 1) * dLat;
-            const double lat2 = lat1 + dLat;
-
-            const double x1 = std::cos((90.0 - lat1) * deg2rad);
-            const double x2 = std::cos((90.0 - lat2) * deg2rad);
 
             const double lon1 = Lons + (k - 1) * dLon;
-            const double lon2 = lon1 + dLon;
-
-            const double FF1 = lon1 * deg2rad;
-            const double FF2 = lon2 * deg2rad;
-
-            const double x0 = std::cos((90.0 - lat0) * deg2rad);
-            const double phi0 = lon0 * deg2rad;
+            const double tphi=NumLon>1 ? (lon0-lon1)/dLon : 0.0;
+            const double tx=NumLat>1 ? latitude_fraction(lat0,lat1,dLat) : 0.0;
 
             const long long idx00 = (k - 1) * NumLat + l - 1;
-            const long long idx10 = k * NumLat + l - 1;
-            const long long idx01 = (k - 1) * NumLat + l;
-            const long long idx11 = k * NumLat + l;
-
-            const double dx = x2 - x1;
-            const double dphi = FF2 - FF1;
-            const double dd = dx * dphi;
-
-            const double epsDD = 1e-14;
-
-            auto interpOneField = [&](const std::vector<double>& F) -> double {
-                const double f00 = F[idx00];
-                const double f10 = F[idx10];
-                const double f01 = F[idx01];
-                const double f11 = F[idx11];
-
-                if (std::abs(dx) < epsDD && std::abs(dphi) < epsDD) {
-                    return f00;
-                }
-
-                if (std::abs(dx) < epsDD) {
-                    const double t = (phi0 - FF1) / dphi;
-                    return f00 + t * (f10 - f00);
-                }
-
-                if (std::abs(dphi) < epsDD) {
-                    const double t = (x0 - x1) / dx;
-                    return f00 + t * (f01 - f00);
-                }
-
-                if (std::abs(dd) < epsDD) {
-                    const double tphi = (phi0 - FF1) / dphi;
-                    const double tx = (x0 - x1) / dx;
-                    const bool right = (tphi >= 0.5);
-                    const bool top = (tx >= 0.5);
-                    if (!right && !top)
-                        return f00;
-                    if (right && !top)
-                        return f10;
-                    if (!right && top)
-                        return f01;
-                    return f11;
-                }
-
-                const double tphi = (phi0 - FF1) / dphi;
-                const double tx = (x0 - x1) / dx;
-                const double bottom = f00 + tphi * (f10 - f00);
-                const double top = f01 + tphi * (f11 - f01);
-                return bottom + tx * (top - bottom);
+            const long long idx10=idx00+(NumLon>1 ? NumLat : 0);
+            const long long idx01=idx00+(NumLat>1 ? 1 : 0);
+            const long long idx11=idx10+(NumLat>1 ? 1 : 0);
+            auto interpOneField = [&](const auto& F) {
+                const double bottom=std::fma(tphi,sample(F,idx10)-sample(F,idx00),sample(F,idx00));
+                const double top=std::fma(tphi,sample(F,idx11)-sample(F,idx01),sample(F,idx01));
+                return std::fma(tx,top-bottom,bottom);
             };
 
             O1(i, j) = interpOneField(F1);

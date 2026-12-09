@@ -1,0 +1,17 @@
+{
+  "file": "MSIM.ForPar",
+  "spacing_deg": "0.25",
+  "lon_lat_shape": [
+    1440,
+    720
+  ],
+  "cells": 1036800,
+  "points": 241001,
+  "absolute_tolerance": 1e-16,
+  "relative_tolerance": 1e-16,
+  "bytes": 47256100,
+  "sha256": "1cef44764e350c3fc70755c87db54104c3f51d45235b8d04c07dd4c2cf1b78eb",
+  "source": "Tesseroid_LineIntegration\\Works_Zhangetal2026\\RunTimeTest3\\MSIM.ForPar",
+  "source_sha256": "1cef44764e350c3fc70755c87db54104c3f51d45235b8d04c07dd4c2cf1b78eb",
+  "observation_sha256": "ae1ec4f8cbb032fde0659fdd3b7a06ddc05a3ed272f54b698d0606b9db7db112"
+}

@@ -1,33 +1,34 @@
-# Makefile for the TLI runtime benchmark on the MPI cluster.
+PROFILE ?= intel
 
-SHELL := /bin/bash
+ifeq ($(PROFILE),intel)
+MPICXX := mpiicpc
+FPFLAGS := -fp-model strict -no-ftz
+else ifeq ($(PROFILE),intel-llvm)
+MPICXX := mpiicpx
+FPFLAGS := -fp-model=precise -ffp-contract=off
+else ifeq ($(PROFILE),gnu)
+MPICXX := mpicxx
+FPFLAGS := -fno-fast-math -ffp-contract=off
+else
+$(error PROFILE must be intel, intel-llvm or gnu)
+endif
 
-CXX = mpicxx
+FLAGS := -O2 -std=c++17 $(FPFLAGS)
+BIN := Results_RT1/.bin
+DRIVERS := Test_RuntimeTest
+HEADERS := _TLI_estimate.h _TLI_gauss_legendre.h _TLI_integralkernel.h _TLI_near_field.h _TLI_precision.h _integral.h _mpi_progress.h
 
-STD     = -std=c++17
-OPT     = -O2 -m64
-INC     = -I.
+.PHONY: all compiler
+all: $(addprefix $(BIN)/,$(DRIVERS)) $(BIN)/validate_output
 
-CXXFLAGS = $(OPT) $(STD)  $(INC)
-LDFLAGS  = 
+compiler:
+	$(MPICXX) --version
 
-SRC  = Test_RuntimeTest.cpp
-PROG = Test_RuntimeTest
+$(BIN):
+	mkdir -p "$@"
 
-HEADERS = \
-  _integral.h \
-  _TLI_integralkernel.h \
-  _TLI_estimate.h
+$(addprefix $(BIN)/,$(DRIVERS)): $(BIN)/%: %.cpp $(HEADERS) Makefile | $(BIN)
+	$(MPICXX) $(FLAGS) "$<" -o "$@"
 
-.PHONY: all clean cleanObj
-
-all: $(PROG)
-
-$(PROG): $(SRC) $(HEADERS)
-	$(CXX) $(CXXFLAGS) "$(SRC)" -o $@ $(LDFLAGS)
-
-clean:
-	rm -f $(PROG) *.o *.obj *.pdb *.dwf *.exe
-
-cleanObj:
-	rm -f *.o *.obj
+$(BIN)/validate_output: validate_output.cpp Makefile | $(BIN)
+	$(MPICXX) $(FLAGS) "$<" -o "$@"

@@ -2,6 +2,7 @@
 
 #include "_integral.h"
 #include "_TLI_integralkernel.h"
+#include "_TLI_near_field.h"
 
 #include <algorithm>
 #include <chrono>
@@ -121,10 +122,11 @@ inline double angular_separation(const Point& point,double source_lat,double sou
     const double half_lon=0.5*std::remainder(source_lon-point.lon,2.0*PI);
     const double slat=std::sin(half_lat),slon=std::sin(half_lon);
     const double hav=clamp(slat*slat+std::cos(point.lat)*std::cos(source_lat)*slon*slon,0.0,1.0);
-    return 2.0*std::atan2(std::sqrt(hav),std::sqrt(std::max(0.0,1.0-hav)));
+    const double opposite_lat=std::sin(0.5*(source_lat+point.lat)),clon=std::cos(half_lon);
+    const double opposite=opposite_lat*opposite_lat+std::cos(point.lat)*std::cos(source_lat)*clon*clon;
+    return 2.0*std::atan2(std::sqrt(hav),std::sqrt(std::max(0.0,opposite)));
 }
 
-// Parameter of closest angular approach on one boundary edge.
 inline double geometric_projection(const Edge& edge,const Point& point){
     if(edge.kind==EdgeKind::Latitude){
         if(std::abs(std::cos(point.lat))<=
@@ -138,20 +140,9 @@ inline double geometric_projection(const Edge& edge,const Point& point){
     return clamp(latitude,edge.a,edge.b);
 }
 
-// At an exact pole, all longitude edges meet at one Cartesian point.  The
-// line-integral representation is analytically valid there, but its separate
-// edge contributions can be O(gap^-3) while their physical sum is finite.
-// Evaluate that removable degeneracy directly in the observation's local
-// Cartesian frame.  Longitude is integrated analytically and the remaining
-// radial/polar rectangle uses a double-exponential product rule after the
-// exact corner-resolving map
-//
-//   b = 2*sqrt(r*rho)*sin(theta/2),  b = |r-rho|*sinh(s).
-//
-// Then d^2=(r-rho)^2+b^2 and rho^2*sin(theta)dtheta drho =
-// rho*b/r db drho, so even a sub-nanometre radial gap is resolved without
-// subtracting large longitude-edge kernels.
-struct PolarDENode { double x=0.0,w=0.0; };
+// Analytic longitude integration avoids cancellation at the pole. The DE rule
+// uses b = 2*sqrt(r*rho)*sin(theta/2) = |r-rho|*sinh(s).
+struct PolarDENode { double x,complement,w; };
 
 inline std::vector<PolarDENode> polar_de_nodes(double step){
     std::vector<PolarDENode> nodes;
@@ -160,45 +151,34 @@ inline std::vector<PolarDENode> polar_de_nodes(double step){
         const double u=0.5*PI*std::sinh(t);
         if(u>20.0)break;
         const double ch=std::cosh(u);
-        const double x=0.5*(1.0+std::tanh(u));
+        const double tail=std::exp(-2.0*u),small=tail/(1.0+tail),large=1.0-small;
         const double w=0.25*PI*std::cosh(t)/(ch*ch)*step;
-        if(k==0)nodes.push_back({x,w});
-        else{
-            if(x<1.0)nodes.push_back({x,w});
-            const double mirror=1.0-x;
-            if(mirror>0.0)nodes.push_back({mirror,w});
-        }
+        nodes.push_back({large,small,w});
+        if(k!=0) nodes.push_back({small,large,w});
     }
     return nodes;
 }
 
 // [1,cos,sin,cos^2,cos*sin,sin^2,cos^3,cos^2*sin,cos*sin^2,sin^3]
 inline std::array<double,10> polar_longitude_moments(double a,double b){
-    const double width=b-a;
-    return {{
-        width,
-        std::sin(b)-std::sin(a),
-        std::cos(a)-std::cos(b),
-        0.5*width+0.25*(std::sin(2.0*b)-std::sin(2.0*a)),
-        0.25*(std::cos(2.0*a)-std::cos(2.0*b)),
-        0.5*width-0.25*(std::sin(2.0*b)-std::sin(2.0*a)),
-        0.25*(3.0*(std::sin(b)-std::sin(a))+
-              (std::sin(3.0*b)-std::sin(3.0*a))/3.0),
-        (std::pow(std::cos(a),3)-std::pow(std::cos(b),3))/3.0,
-        (std::pow(std::sin(b),3)-std::pow(std::sin(a),3))/3.0,
-        (-std::cos(b)+std::pow(std::cos(b),3)/3.0)-
-        (-std::cos(a)+std::pow(std::cos(a),3)/3.0)
-    }};
+    const double width=b-a,half=0.5*width,mid=a+half;
+    if(width==2.0*PI) return {{width,0,0,PI,0,PI,0,0,0,0}};
+    const double sm=std::sin(mid),cm=std::cos(mid),sh=std::sin(half);
+    const double w2=width*width;
+    const double s2=half*(width<0.125 ? w2*(1.0/6.0+w2*(-1.0/120.0+
+        w2*(1.0/5040.0+w2*(-1.0/362880.0+w2/39916800.0)))) : 1.0-sinc(width));
+    const double c2=width-s2,cs2=(2.0/3.0)*sh*sh*sh,c3=2.0*sh-cs2;
+    return {{width,2*sh*cm,2*sh*sm,cm*cm*c2+sm*sm*s2,sm*cm*(c2-s2),
+             sm*sm*c2+cm*cm*s2,cm*(cm*cm*c3+3*sm*sm*cs2),
+             sm*(cm*cm*c3+(sm*sm-2*cm*cm)*cs2),
+             cm*(sm*sm*c3+(cm*cm-2*sm*sm)*cs2),sm*(sm*sm*c3+3*cm*cm*cs2)}};
 }
 
 inline bool polar_cartesian_applicable(const Prism& prism,const Point& point){
     const bool north=close_coordinate(point.lat,0.5*PI);
     const bool south=close_coordinate(point.lat,-0.5*PI);
     const bool radially_separate=point.r>prism.r2||point.r<prism.r1;
-    // The Cartesian polar integral is nonsingular whenever the observation
-    // and source are separated either radially or angularly.  Requiring only
-    // radial separation incorrectly sent exact-r1/r2 observations outside a
-    // polar cap through the cancellation-prone line-edge representation.
+    // Radial or angular separation is sufficient for a nonsingular polar integral.
     const bool angularly_separate=(north||south)&&
         !closed_coordinate(point.lat,prism.lat1,prism.lat2);
     return (north||south)&&(radially_separate||angularly_separate);
@@ -215,9 +195,7 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
     const auto nodes=polar_de_nodes(step);
     Components total{},correction{},magnitude{};
 
-    // If the observation radius lies inside the source interval, the narrow
-    // radial ridge is centred at rho=point.r.  Split there so the DE rule
-    // clusters nodes on both sides of the ridge instead of only at r1/r2.
+    // Split at the observation radius to resolve the interior radial ridge.
     std::array<std::pair<double,double>,2> radial_panels{{
         {prism.r1,prism.r2},{0.0,0.0}}};
     std::size_t radial_panel_count=1;
@@ -233,7 +211,9 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
       const double radial_width=radial_b-radial_a;
       for(const auto& radial_node:nodes)for(const auto& angular_node:nodes){
         const double rho=radial_a+radial_width*radial_node.x;
-        const double radial_delta=point.r-rho;
+        const double radial_delta=radial_node.x<=0.5
+            ? std::fma(-radial_width,radial_node.x,point.r-radial_a)
+            : std::fma(radial_width,radial_node.complement,point.r-radial_b);
         const double radial_gap=std::abs(radial_delta);
         const double root=std::sqrt(point.r*rho);
         const double b_min=2.0*root*std::sin(0.5*theta_min);
@@ -241,9 +221,7 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
         double b=0.0;
         double angular_jacobian=0.0;
         if(radial_gap==0.0){
-            // A DE radial node can round exactly onto r1/r2 in kilometre
-            // coordinates.  When the source is angularly separated from the
-            // pole, b_min is positive and direct integration in b is smooth.
+            // Rounded zero radial gaps use the direct b map.
             b=b_min+(b_max-b_min)*angular_node.x;
             angular_jacobian=(b_max-b_min)*angular_node.w;
         }else{
@@ -257,7 +235,7 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
         }
         const double half_sine=b/(2.0*root);
         const double half_cosine=std::sqrt(
-            std::max(0.0,1.0-half_sine*half_sine));
+            std::max(0.0,(1.0-half_sine)*(1.0+half_sine)));
         const double transverse=b*std::sqrt(rho/point.r)*half_cosine;
         const double qx_scale=pole_sign*transverse;
         const double qy_scale=-transverse;
@@ -324,7 +302,6 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
     Components previous{},previous_difference{},coarse_difference{};
     Components current{},absolute{};
     std::size_t evaluations=0;
-    bool have_previous=false,have_previous_difference=false;
     constexpr std::array<double,5> steps{{
         0.25,0.125,0.0625,0.03125,0.015625}};
     const bool touches_observation_pole=
@@ -335,26 +312,18 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
     const std::size_t step_count=
         touches_observation_pole&&radial_gap/point.r<1.0e-6?5:4;
     for(std::size_t step_index=0;step_index<step_count;++step_index){
-        const double step=steps[step_index];
-        Components level_absolute{};
-        current=polar_cartesian_level(
-            prism,point,step,&level_absolute,&evaluations);
-        absolute=level_absolute;
-        if(have_previous){
-            Components difference{};
-            for(std::size_t k=0;k<20;++k)
-                difference[k]=std::abs(current[k]-previous[k]);
-            if(have_previous_difference)
-                coarse_difference=previous_difference;
-            previous_difference=difference;
-            have_previous_difference=true;
+        current=polar_cartesian_level(prism,point,steps[step_index],&absolute,&evaluations);
+        if(step_index>0){
+            coarse_difference=previous_difference;
+            for(std::size_t k=0;k<current.size();++k)
+                previous_difference[k]=std::abs(current[k]-previous[k]);
         }
         previous=current;
-        have_previous=true;
     }
 
     const double scale=options.gravitational_constant*prism.density;
     const double scale_abs=std::abs(scale);
+    const std::size_t interval_count=polar_de_nodes(steps[step_count-1]).size();
     std::vector<EstimateInfo> result(20);
     const double milliseconds=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
@@ -362,8 +331,7 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
         auto& item=result[k];
         item.component=static_cast<Component>(k);
         item.value=scale*current[k];
-        const double fine_difference=have_previous_difference
-            ? previous_difference[k]:0.0;
+        const double fine_difference=previous_difference[k];
         const double preceding_difference=coarse_difference[k];
         double normalized_error=fine_difference;
         if(preceding_difference>0.0&&
@@ -374,7 +342,7 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
         item.error=scale_abs*normalized_error;
         item.absolute=scale_abs*absolute[k];
         item.integral_evaluations=evaluations;
-        item.intervals=polar_de_nodes(steps[step_count-1]).size();
+        item.intervals=interval_count;
         const double effective_rtol=std::max(
             options.integration.rtol,
             500.0*std::numeric_limits<double>::epsilon());
@@ -391,29 +359,9 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
 
 } // namespace detail
 
-inline std::vector<EstimateInfo> estimate_all(const Prism& prism,const Point& point,
-                                               const EstimateOptions& options={});
-
-inline double estimate_component_independent(Component c,const Prism& prism,
-                                              const Point& point,
-                                              const EstimateOptions& options,
-                                              EstimateInfo* output);
-
-inline double estimate(Component c, const Prism& prism, const Point& point,
-                            const EstimateOptions& options={}, EstimateInfo* output=nullptr) {
-    return estimate_component_independent(c,prism,point,options,output);
-}
-
-inline double estimate(const std::string& name, const Prism& prism,
-                            const Point& point, const EstimateOptions& options={},
-                            EstimateInfo* info=nullptr) {
-    return estimate(component(name),prism,point,options,info);
-}
-
-inline double estimate_component_independent(Component component_id,const Prism& prism,
-                                              const Point& point,
-                                              const EstimateOptions& options,
-                                              EstimateInfo* output) {
+inline double estimate(Component component_id, const Prism& prism,
+                       const Point& point, const EstimateOptions& options={},
+                       EstimateInfo* output=nullptr) {
     const auto start=std::chrono::steady_clock::now();
     detail::validate_geometry(prism,point);
     if(detail::polar_cartesian_applicable(prism,point)){
@@ -440,11 +388,11 @@ inline double estimate_component_independent(Component component_id,const Prism&
             Point p1=point,p2=point,p3=point;
             p1.r=prism.r2+h;p2.r=prism.r2+0.5*h;p3.r=prism.r2+0.25*h;
             EstimateInfo i1,i2,i3;
-            const double f1=estimate_component_independent(component_id,prism,p1,options,&i1);
-            const double f2=estimate_component_independent(component_id,prism,p2,options,&i2);
-            const double f3=estimate_component_independent(component_id,prism,p3,options,&i3);
-            const double r1=2.0*f2-f1,r2=2.0*f3-f2;
-            best=i3;best.value=(4.0*r2-r1)/3.0;
+            const double f1=estimate(component_id,prism,p1,options,&i1);
+            const double f2=estimate(component_id,prism,p2,options,&i2);
+            const double f3=estimate(component_id,prism,p3,options,&i3);
+            const double r1=f2+(f2-f1),r2=f3+(f3-f2);
+            best=i3;best.value=r2+(r2-r1)/3.0;
             best.error=(8.0*i3.error+6.0*i2.error+i1.error)/3.0+std::abs(best.value-r2);
             best.absolute=(8.0*i3.absolute+6.0*i2.absolute+i1.absolute)/3.0;
             best.integral_evaluations=i1.integral_evaluations+i2.integral_evaluations+i3.integral_evaluations;
@@ -473,15 +421,12 @@ inline double estimate_component_independent(Component component_id,const Prism&
         return 0.0;
     }
 
-    const double lon_center=0.5*(prism.lon1+prism.lon2);
     const bool at_pole=std::abs(std::cos(point.lat))<=64.0*std::numeric_limits<double>::epsilon();
     const double effective_lon=at_pole?0.0:point.lon;
     const std::size_t component_index=static_cast<std::size_t>(component_id);
-    const bool symmetry_odd=(component_index==2||component_index==5||component_index==8||
-        component_index==11||component_index==14||component_index==16||component_index==18);
-    const bool exact_zero=symmetry_odd&&
-        std::abs(effective_lon-lon_center)<=64.0*std::numeric_limits<double>::epsilon()*
-        std::max(1.0,std::abs(lon_center));
+    const bool symmetry_odd=component_index<detail::jet_exponent.size()&&
+        detail::jet_exponent[component_index].y%2!=0;
+    const bool exact_zero=symmetry_odd && effective_lon-prism.lon1==prism.lon2-effective_lon;
     if(exact_zero){
         result.value=0.0;result.error=0.0;result.converged=true;
         result.milliseconds=std::chrono::duration<double,std::milli>(
@@ -505,8 +450,15 @@ inline double estimate_component_independent(Component component_id,const Prism&
             const detail::ScopedJetContext context(static_cast<std::size_t>(component_id));
             prepared=prepare_paired_kernel(prism,point,kind);
         }
-        auto f=[&](double z){return paired_kernel_prepared(
-            component_id,prism,prepared,center+half*z);};
+        const double origin=family==0 ? prepared.frame.lon : prepared.frame.lat;
+        const double lower=family==0 ? prism.lon1 : prism.lat1;
+        const double upper=family==0 ? prism.lon2 : prism.lat2;
+        const double offset_mid=0.5*((lower-origin)+(upper-origin));
+        auto f=[&](double z){
+            const detail::ScopedJetContext context(component_index);
+            return detail::derivative(paired_kernel_jet(prism,prepared,std::fma(half,z,center),
+                std::fma(half,z,offset_mid)),component_id);
+        };
 
         double fixed=0.0,t0=0.0;
         if(family==0){
@@ -543,14 +495,14 @@ inline double estimate_component_independent(Component component_id,const Prism&
             auto mapped=[&](double s){
                 double z=s,jacobian=1.0;
                 if(projection_left&&projection_right){
-                    z=a+0.5*(b-a)*(1.0-std::cos(s));
+                    z=a+(b-a)*std::pow(std::sin(0.5*s),2);
                     jacobian=0.5*(b-a)*std::sin(s);
                 }else if(projection_left){
-                    z=a+(b-a)*(1.0-std::cos(s));
+                    z=a+2.0*(b-a)*std::pow(std::sin(0.5*s),2);
                     jacobian=(b-a)*std::sin(s);
                 }else if(projection_right){
-                    z=a+(b-a)*std::sin(s);
-                    jacobian=(b-a)*std::cos(s);
+                    z=b-2.0*(b-a)*std::pow(std::sin(0.5*s),2);
+                    jacobian=(b-a)*std::sin(s);
                 }
                 return f(z)*jacobian;
             };
@@ -590,23 +542,103 @@ inline double estimate_component_independent(Component component_id,const Prism&
     return result.value;
 }
 
-inline std::vector<EstimateInfo> estimate_all(const Prism& prism,const Point& point,
-                                               const EstimateOptions& options) {
-    detail::validate_geometry(prism,point);
-    if(detail::polar_cartesian_applicable(prism,point))
-        return detail::polar_cartesian_estimate_all(prism,point,options);
+inline double estimate_component_independent(Component component,const Prism& prism,const Point& point,
+                                             const EstimateOptions& options,EstimateInfo* info) {
+    return estimate(component,prism,point,options,info);
+}
+
+inline double estimate(const std::string& name, const Prism& prism,
+                       const Point& point, const EstimateOptions& options={},
+                       EstimateInfo* info=nullptr) {
+    return estimate(component(name),prism,point,options,info);
+}
+
+namespace detail {
+
+inline bool near_field_applicable(const Prism& prism, const Point& point) {
+    const double longitude_span = prism.lon2 - prism.lon1;
+    if (longitude_span > PI || prism.r2 / point.r > 2.0 ||
+        std::abs(std::cos(point.lat)) <= 64.0 * std::numeric_limits<double>::epsilon())
+        return false;
+
+    const double latitude_center = 0.5 * (prism.lat1 + prism.lat2);
+    const double source_size = std::max({prism.lat2 - prism.lat1,
+        longitude_span * std::cos(latitude_center), (prism.r2 - prism.r1) / prism.r2});
+    const double radial_gap = std::max({0.0, prism.r1 - point.r, point.r - prism.r2}) / prism.r2;
+    if (radial_gap > source_size) return false;
+
+    const double longitude_center = 0.5 * (prism.lon1 + prism.lon2);
+    const double nearby_longitude = longitude_center + std::remainder(point.lon - longitude_center, 2.0 * PI);
+    const double angle = angular_separation(point, std::min(std::max(point.lat, prism.lat1), prism.lat2),
+        std::min(std::max(nearby_longitude, prism.lon1), prism.lon2));
+    return std::hypot(radial_gap, angle) <= source_size &&
+        boundary_location(prism, point) == BoundaryLocation::Regular;
+}
+
+inline std::vector<EstimateInfo> estimate_all_in_units(const Prism& input_prism, Point input_point,
+                                                       const EstimateOptions& options, bool degrees) {
+    const double angle_scale = degrees ? PI / 180.0 : 1.0;
+    if (degrees) {
+        input_point.lon = std::remainder(input_point.lon, 360.0);
+        if (input_point.lon >= 180.0) input_point.lon = -180.0;
+    }
+    const double longitude = input_point.lon * angle_scale;
+    const Point point{input_point.lat * angle_scale,
+        degrees ? normalize_longitude(longitude) : longitude, input_point.r};
+    const Prism prism{input_prism.lat1 * angle_scale, input_prism.lat2 * angle_scale,
+        input_prism.lon1 * angle_scale, input_prism.lon2 * angle_scale,
+        input_prism.r1, input_prism.r2, input_prism.density};
+    validate_geometry(prism, point);
+    if (polar_cartesian_applicable(prism, point))
+        return polar_cartesian_estimate_all(prism, point, options);
+
     std::vector<EstimateInfo> result(20);
-    for(int k=0;k<20;++k)
-        estimate_component_independent(static_cast<Component>(k),prism,point,options,
-            &result[static_cast<std::size_t>(k)]);
+    if (near_field_applicable(prism, point)) {
+        const auto start = std::chrono::steady_clock::now();
+        near_field::Integral integral;
+        if (near_field::evaluate(input_prism, input_point, degrees,
+                options.gravitational_constant, options.integration, integral)) {
+            const double milliseconds = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            const double epsilon = std::numeric_limits<double>::epsilon();
+            const double relative_tolerance = std::max(options.integration.rtol, 500.0 * epsilon);
+            for (std::size_t k = 0; k < result.size(); ++k) {
+                auto& item = result[k];
+                item.component = static_cast<Component>(k);
+                item.value = static_cast<double>(integral.value.coefficient[k]);
+                item.error = static_cast<double>(integral.error.coefficient[k]);
+                item.absolute = static_cast<double>(integral.absolute.coefficient[k]);
+                item.integral_evaluations = integral.evaluations;
+                item.intervals = integral.intervals;
+                item.milliseconds = milliseconds;
+                const double tolerance = std::max({options.integration.atol,
+                    relative_tolerance * std::abs(item.value), 50.0 * epsilon * item.absolute});
+                item.converged = item.error <= tolerance;
+            }
+            if (std::all_of(result.begin(), result.end(), [](const EstimateInfo& item) {
+                return std::isfinite(item.value) && std::isfinite(item.error) && std::isfinite(item.absolute);
+            })) return result;
+        }
+    }
+    for (std::size_t k = 0; k < result.size(); ++k)
+        estimate(static_cast<Component>(k), prism, point, options, &result[k]);
     return result;
 }
 
-// Compatibility interface for the Work1 programs in the original Tesseroid
-// package. Input angles are degrees, radii are kilometres, and G=1, exactly as
-// in Work1_SetGravityParameters.m. TLI is length-unit invariant, so retaining
-// kilometres also retains the original Work output units. Output component
-// order is byte-for-byte compatible with Result_TFG.dat.
+} // namespace detail
+
+inline std::vector<EstimateInfo> estimate_all(const Prism& prism, const Point& point,
+                                               const EstimateOptions& options = {}) {
+    return detail::estimate_all_in_units(prism, point, options, false);
+}
+
+// Angular coordinates are in degrees.
+inline std::vector<EstimateInfo> estimate_all_degrees(const Prism& prism, const Point& point,
+                                                       const EstimateOptions& options = {}) {
+    return detail::estimate_all_in_units(prism, point, options, true);
+}
+
+// Work1 uses degrees, kilometres, and G=1.
 namespace work_detail {
 
 using OutputPointers = std::array<double*,20>;
@@ -624,13 +656,11 @@ inline std::array<double,20> coordinate(
     const double* lamda1,const double* lamda2,const double* r1,
     const double* r2,const double* rho,double latitude,double longitude,
     double radius,const EstimateOptions& opts){
-    constexpr double degree=PI/180.0;
-    const Point point{degree*latitude,detail::normalize_longitude(degree*longitude),radius};
+    const Point point{latitude,longitude,radius};
     std::array<double,20> sum{},correction{};
     for(int j=0;j<model_count;++j){
-        const Prism prism{degree*fai1[j],degree*fai2[j],
-            degree*lamda1[j],degree*lamda2[j],r1[j],r2[j],rho[j]};
-        const auto value=estimate_all(prism,point,opts);
+        const Prism prism{fai1[j],fai2[j],lamda1[j],lamda2[j],r1[j],r2[j],rho[j]};
+        const auto value=estimate_all_degrees(prism,point,opts);
         for(std::size_t k=0;k<sum.size();++k)
             detail::compensated_add(value[k].value,sum[k],correction[k]);
     }
@@ -640,9 +670,7 @@ inline std::array<double,20> coordinate(
 
 inline void store(const std::array<double,20>& value,
                   const OutputPointers& output,int i){
-    // New canonical order: Vxz/Vyz/Vxyy/Vxzz/Vyzz. The Work file uses the
-    // equivalent symmetric labels Vzx/Vzy/Vyyx/Vzzx/Vzzy.
-    for(std::size_t k=0;k<value.size();++k)output[k][i]=static_cast<double>(value[k]);
+    for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
 }
 
 using MagneticOutputPointers = std::array<double*,10>;
@@ -653,19 +681,15 @@ inline std::array<double,10> magnetic_coordinate(
     const double* r2,const double* mx,const double* my,const double* mz,
     double latitude,double longitude,double radius,const EstimateOptions& opts){
     constexpr double degree=PI/180.0;
-    const Point point{degree*latitude,detail::normalize_longitude(degree*longitude),radius};
+    const Point point{latitude,longitude,radius};
     const double data_lat=degree*latitude;
     const double cos_data_lat=std::cos(data_lat);
     const double sin_data_lat=std::sin(data_lat);
     std::array<double,10> sum{},correction{};
     for(int j=0;j<model_count;++j){
-        const Prism prism{degree*fai1[j],degree*fai2[j],
-            degree*lamda1[j],degree*lamda2[j],r1[j],r2[j],1.0};
-        const auto g=estimate_all(prism,point,opts);
+        const Prism prism{fai1[j],fai2[j],lamda1[j],lamda2[j],r1[j],r2[j],1.0};
+        const auto g=estimate_all_degrees(prism,point,opts);
 
-        // Rotate the model-centred north/east/up magnetization into the
-        // observation-centred Cartesian frame. This is the same rotation as
-        // the original Tesseroid_MagneticEstimate implementation.
         const double beta=degree*(0.5*(lamda1[j]+lamda2[j])-longitude);
         const double source_lat=degree*0.5*(fai1[j]+fai2[j]);
         const double cb=std::cos(beta),sb=std::sin(beta);
@@ -697,7 +721,7 @@ inline std::array<double,10> magnetic_coordinate(
 
 inline void store(const std::array<double,10>& value,
                   const MagneticOutputPointers& output,int i){
-    for(std::size_t k=0;k<value.size();++k)output[k][i]=static_cast<double>(value[k]);
+    for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
 }
 
 } // namespace work_detail

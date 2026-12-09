@@ -35,10 +35,12 @@ The shell algorithm reconstructs upper/lower radii and material properties on a 
 
 For cells wider than two degrees, the near region reduces to the central TLI cell plus the far calculation. Component masks avoid unnecessary kernels for Vz-only gravity and magnetic-vector-only calculations. The far evaluator internally obtains `Integral2Info` but the public shell interface does not propagate those convergence/budget warnings; requested tolerances are therefore not an end-to-end shell error guarantee.
 
-The central-cell wrapper floors both absolute and relative requests at `1e-10`, in addition to the standalone floating-point controls. Effective settings thus differ between numerical regions.
+The central-cell wrapper floors both absolute and relative requests at `1e-13`, in addition to the standalone floating-point controls. Effective settings thus differ between numerical regions.
 
 Shell interpolation and the homogeneous near-cell replacement introduce source-model approximations. The shell output is not the exact response of an arbitrary collection of original independent tesseroids. Compare methods using an explicitly shared source representation before making pointwise accuracy or speed claims.
 
-## Distinct header variants
+## Numerical stability and verification
 
-The `C++Codes` and `TLI_MMSI` production headers were retained byte-for-byte. The shell kernel includes a short thin-layer radial-series branch absent from ordinary TLI. Identical-looking names do not imply identical implementation. Keep variants in separate executables; the release tests do so. Duplicate ordinary headers retained in the standalone cluster/runtime folders have matching original hashes, documented by `SOURCE_INVENTORY.csv`.
+The central-cell scalar kernel forms distances from half angles and radial gaps. It uses local Cartesian direction derivatives, rationalized endpoint differences and joint radial/angular expansions for thin layers with nearly coincident edges. The gridded-shell far field interpolates layer thickness and radial offset directly, integrates radial moments with a centered series and compensates the signed surface quadrature sums. The ordinary all-component API also has a higher-precision near-field path.
+
+The release tests exercise all 20 components at 25 tesseroid geometries and on 10 radial rays. The complete-shell comparison measures the remaining angular quadrature error independently of the radial kernel. The source and package inventories from the original publication candidate describe the October snapshot. The current Slurm packages carry individual SHA-256 manifests. [Formula derivations, numerical comparisons and test data](../Tests/numerical_stability.md)

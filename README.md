@@ -4,7 +4,7 @@ C++17 and MATLAB code for gravity and magnetic forward modelling in spherical ge
 
 [中文说明](README.zh-CN.md) · [Build](docs/BUILD.md) · [API and units](docs/API.md) · [Method](docs/METHOD.md) · [Reproduction](docs/REPRODUCIBILITY.md) · [Validation](docs/VALIDATION.md)
 
-This is the `0.1.0-rc.1` publication candidate, prepared from the authors' local research snapshot on 2026-10-18. The accompanying manuscript is **“An exact line-integral formulation for evaluating tesseroid potentials and their derivatives through third order”**, Pan Zhang and Jinsong Du. The public repository is https://github.com/ZhangPan-666/Tesseroid-LineIntegration. A publication DOI has not yet been assigned.
+The original `0.1.0-rc.1` publication candidate was prepared from the authors' research snapshot on 2026-10-18. The 2026-12-09 source revision includes regression tests for cancellation in tesseroid and gridded-shell kernels. [Numerical stability report](Tests/numerical_stability.md) The accompanying manuscript is **“An exact line-integral formulation for evaluating tesseroid potentials and their derivatives through third order”**, Pan Zhang and Jinsong Du. The public repository is https://github.com/ZhangPan-666/Tesseroid-LineIntegration. A publication DOI has not yet been assigned.
 
 ## Quick start
 
