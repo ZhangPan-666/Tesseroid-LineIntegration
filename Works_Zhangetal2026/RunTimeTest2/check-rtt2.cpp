@@ -24,14 +24,13 @@ int main(int argc, char** argv) {
             counts[r] = points / ranks + (r < points % ranks);
             if (r) offsets[r] = offsets[r - 1] + counts[r - 1];
         }
-        Tesseroid::MpiProgress progress(points, rank, ranks);
+        Tesseroid::RankZeroProgress progress(rank, counts[rank]);
         std::vector<double> local(counts[rank]), global(rank == 0 ? points : 0);
         for (int i = 0; i < counts[rank]; ++i) {
             if (i == counts[rank] / 2)
                 std::this_thread::sleep_for(std::chrono::milliseconds(50 * (rank % 13)));
             progress.update(i + 1);
         }
-        progress.finish(counts[rank]);
         for (int k = 0; k < 20; ++k) {
             for (int i = 0; i < counts[rank]; ++i)
                 local[i] = (offsets[rank] + i) * 20.0 + k;
@@ -50,5 +49,5 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
     }
-    MPI_Finalize();
+    return Tesseroid::mpi::finalize(rank);
 }

@@ -68,7 +68,7 @@ inline void Work2MagVectorComputeMPI(double lons, double lone, double lats, doub
         sourceLatSin[j] = std::sin(sourceLatitude);
     }
 
-    Tesseroid::MpiProgress progress(pointCount, rank, nprocs);
+    Tesseroid::RankZeroProgress progress(rank, localCount);
     for (int i = 0; i < localCount; ++i) {
         const int globalIndex = offset + i;
         const double observationLatitude =
@@ -124,7 +124,6 @@ inline void Work2MagVectorComputeMPI(double lons, double lone, double lats, doub
         localVz[i] = gx6 + gy8 + gz9;
         progress.update(i + 1);
     }
-    progress.finish(localCount);
     Tesseroid::mpi::stage(rank, "gathering magnetic vector results");
 
     if (rank == 0) {
@@ -330,7 +329,6 @@ int main(int argc, char** argv) {
     }
 
     Tesseroid::mpi::broadcast(&writeOK, 1, MPI_INT, "output write status broadcast");
-    Tesseroid::mpi::stage(rank, "finalizing MPI");
-    MPI_Finalize();
-    return writeOK ? EXIT_SUCCESS : EXIT_FAILURE;
+    const int exitStatus = Tesseroid::mpi::finalize(rank);
+    return writeOK ? exitStatus : EXIT_FAILURE;
 }

@@ -13,10 +13,10 @@
 
 set -euo pipefail
 export LC_ALL=C MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-mode=${1:-smoke}
+mode=${1:-verify}
 alternative=${2:-staggered}
-if (( $# > 2 )) || [[ $mode != smoke && $mode != full ]] || [[ $alternative != staggered && $alternative != dynamic ]]; then
-    echo 'Usage: sbatch run.pbs [smoke|full] [staggered|dynamic]' >&2
+if (( $# > 2 )) || [[ $mode != verify && $mode != diagnose && $mode != smoke && $mode != full ]] || [[ $alternative != staggered && $alternative != dynamic ]]; then
+    echo 'Usage: sbatch run.pbs [verify|diagnose|smoke|full] [staggered|dynamic]' >&2
     exit 1
 fi
 ranks=${SLURM_NTASKS:?Missing Slurm allocation}
@@ -31,16 +31,22 @@ timings="$out/Timings.csv"
 diagnostics="$out/Diagnostics.txt"
 scheduling="$out/Scheduling.tsv"
 stage=setup
-printf 'mode=%s\ncomparison=static/%s\nranks=%s\nnodes=%s\n' "$mode" "$alternative" "$ranks" "${SLURM_JOB_NODELIST:-}" > "$verdict"
+printf 'mode=%s\nranks=%s\nnodes=%s\n' "$mode" "$ranks" "${SLURM_JOB_NODELIST:-}" > "$verdict"
+if [[ $mode == smoke || $mode == full ]]; then
+printf 'comparison=static/%s\n' "$alternative" >> "$verdict"
 printf 'phase,pair,order,grid_deg,mpi_ranks,points,program_seconds,wall_seconds,output_sha256,schedule\n' > "$timings"
 printf 'phase\tpair\tgrid_deg\tstatic_s\t%s_s\tsaved_s\tspeedup\tstatic_wall_s\t%s_wall_s\tmin_worker_points\tmax_worker_points\tmax_reassign_wait_s\tmax_end_queue_s\n' "$alternative" "$alternative" > "$scheduling"
 : > "$diagnostics"
+fi
 finish() {
     local code=$?
     printf 'last_stage=%s\nexit_status=%s\n' "$stage" "$code" >> "$verdict"
     rm -rf -- "$tmp"
 }
 trap finish EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 sha256sum --check --quiet --strict Cluster_RT4.sha256
 if ! command -v mpiicpc >/dev/null; then
@@ -49,6 +55,11 @@ if ! command -v mpiicpc >/dev/null; then
     set -u
 fi
 mpiicpc --version > "$out/Compiler.txt"
+if [[ $mode == verify || $mode == diagnose ]]; then
+    source "$root/diagnose.sh"
+    stage=complete
+    exit 0
+fi
 for program in check-rtt2 Work1_MassShellIntegrationMPI validate_output; do
     mpiicpc -O2 -std=c++17 -fp-model strict -no-ftz -DTLI_ENABLE_MPI "$program.cpp" -o "$tmp/$program"
 done

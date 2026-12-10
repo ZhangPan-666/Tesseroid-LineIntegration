@@ -1928,7 +1928,7 @@ inline void MassShellIntegrationMPI(
         std::copy(Radius, Radius + NumPoint, radius.begin());
     }
     mpi::stage(rank, "broadcasting model and observations");
-    mpi::barrier("model and observations broadcast entry");
+
     mpi::broadcast(r2.data(), static_cast<int>(count), MPI_DOUBLE, "model and observations broadcast");
     mpi::broadcast(r1.data(), static_cast<int>(count), MPI_DOUBLE, "model and observations broadcast");
     mpi::broadcast(rho.data(), static_cast<int>(count), MPI_DOUBLE, "model and observations broadcast");
@@ -1945,7 +1945,7 @@ inline void MassShellIntegrationMPI(
     std::array<std::vector<double>, 20> local;
     for (auto& values : local)
         values.resize(local_count);
-    MpiProgress progress(NumPoint, rank, processes);
+    RankZeroProgress progress(rank, local_count);
     for (int i = 0; i < local_count; ++i) {
         const int p = offset + i;
         Tesseroid_GravityPointEstimate(
@@ -1958,14 +1958,14 @@ inline void MassShellIntegrationMPI(
             &local[15][i], &local[18][i], &local[19][i]);
         progress.update(i + 1);
     }
-    progress.finish(local_count);
     mpi::stage(rank, "gathering gravity results");
     const std::array<double*, 20> output{
         V, Vx, Vy, Vz, Vxx, Vxy, Vzx, Vyy, Vzy, Vzz,
         Vxxx, Vxxy, Vxxz, Vyyx, Vxyz, Vzzx, Vyyy, Vyyz, Vzzy, Vzzz};
     for (std::size_t k = 0; k < output.size(); ++k)
         mpi::gather(local[k].data(), local_count, MPI_DOUBLE, output[k],
-                    counts.data(), offsets.data(), "gravity result gather");
+                    counts.data(), offsets.data(), "gravity result gather",
+                    static_cast<int>(k + 1), static_cast<int>(output.size()));
 }
 
 inline void MagnetizationShellIntegrationMPI(
@@ -1998,7 +1998,7 @@ inline void MagnetizationShellIntegrationMPI(
         std::copy(Radius, Radius + NumPoint, radius.begin());
     }
     mpi::stage(rank, "broadcasting model and observations");
-    mpi::barrier("model and observations broadcast entry");
+
     for (double* data : {r2.data(), r1.data(), mx.data(), my.data(), mz.data()})
         mpi::broadcast(data, static_cast<int>(count), MPI_DOUBLE, "model and observations broadcast");
     mpi::broadcast(latitude.data(), NumPoint, MPI_DOUBLE, "model and observations broadcast");
@@ -2013,7 +2013,7 @@ inline void MagnetizationShellIntegrationMPI(
     std::array<std::vector<double>, 10> local;
     for (auto& values : local)
         values.resize(local_count);
-    MpiProgress progress(NumPoint, rank, processes);
+    RankZeroProgress progress(rank, local_count);
     for (int i = 0; i < local_count; ++i) {
         const int p = offset + i;
         Tesseroid_MagneticPointEstimate(
@@ -2024,13 +2024,13 @@ inline void MagnetizationShellIntegrationMPI(
             &local[8][i], &local[9][i]);
         progress.update(i + 1);
     }
-    progress.finish(local_count);
     mpi::stage(rank, "gathering magnetization results");
     const std::array<double*, 10> output{
         V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz};
     for (std::size_t k = 0; k < output.size(); ++k)
         mpi::gather(local[k].data(), local_count, MPI_DOUBLE, output[k],
-                    counts.data(), offsets.data(), "magnetization result gather");
+                    counts.data(), offsets.data(), "magnetization result gather",
+                    static_cast<int>(k + 1), static_cast<int>(output.size()));
 }
 #endif
 

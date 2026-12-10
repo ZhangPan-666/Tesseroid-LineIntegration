@@ -295,7 +295,7 @@ int main(int argc, char** argv)
                 << "Output: " << OUTPUT_FILE << "\n\n";
         }
 
-        Tesseroid::MpiProgress progress(static_cast<int>(points.size()), rank, processCount);
+        Tesseroid::RankZeroProgress progress(rank, localCount);
         Tesseroid::mpi::check(MPI_Barrier(MPI_COMM_WORLD), "start timing");
         const double benchmarkStart = MPI_Wtime();
 
@@ -316,7 +316,6 @@ int main(int argc, char** argv)
         }
 
         const double localElapsed = MPI_Wtime() - benchmarkStart;
-        progress.finish(localCount);
 
         std::vector<int> resultCounts(processCount, 0);
         std::vector<int> resultDisplacements(processCount, 0);
@@ -354,7 +353,6 @@ int main(int argc, char** argv)
                       << std::flush;
         }
 
-        Tesseroid::mpi::stage(rank, "finalizing MPI");
     }
     catch (const std::exception& error) {
         std::cerr << "Rank " << rank << " error: " << error.what() << '\n';
@@ -362,10 +360,5 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    MPI_Finalize();
-
-    if (rank == 0) {
-        std::cout << "finished MPI_Finalize\n" << std::flush;
-    }
-    return 0;
+    return Tesseroid::mpi::finalize(rank);
 }

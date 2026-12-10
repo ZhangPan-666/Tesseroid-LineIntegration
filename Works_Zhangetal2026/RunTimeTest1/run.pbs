@@ -44,7 +44,7 @@ manifest=Cluster_RT1.sha256
 state="$results/.state"
 bin="$root/$results/.bin"
 job_log="$results/logs/$job_id"
-launcher=(srun "--mpi=$SLURM_MPI_TYPE" "--ntasks=$ranks" --cpus-per-task=1 --cpu-bind=cores)
+launcher=(srun "--mpi=$SLURM_MPI_TYPE" "--ntasks=$ranks" --cpus-per-task=1 --cpu-bind=cores --kill-on-bad-exit=1)
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
@@ -70,9 +70,9 @@ run_case() {
     local logfile="$job_log/$key.log"
     local target="$results/$output" status=FAILED reason= program_seconds= checksum=
     local model= expected=$output scratch start elapsed wall temporary launch_status
-    scratch=$(mktemp -d -- "$results/.$key-XXXXXXXX")
+    scratch=$(mktemp -d -- "$job_log/$key.XXXXXXXX")
     start=$(date +%s%N)
-    log "START $key (case $2/${#records[@]})"
+    log "START $key (case $2/${#records[@]}) | working directory $scratch"
 
     if [[ -n $input ]]; then
         model="$root/$input"
@@ -104,8 +104,10 @@ run_case() {
 
     elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
     printf -v wall '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
-    rm -rf -- "$scratch"
-    if [[ $status != OK ]]; then
+    if [[ $status == OK ]]; then
+        rm -rf -- "$scratch"
+    else
+        reason+="; working files in $scratch"
         (( failures += 1 ))
         target= program_seconds= checksum=
     fi
@@ -140,7 +142,7 @@ if ! cmp -s -- "$job_log/RunConfig.txt" "$results/RunConfig.txt"; then
 fi
 printf 'job_id=%s\nnode_list=%s\nstarted_utc=%s\n' \
     "$job_id" "${SLURM_JOB_NODELIST:-}" "$(date -u +%FT%TZ)" > "$job_log/Job.txt"
-log "MPI $ranks ranks | srun --mpi=$SLURM_MPI_TYPE --cpu-bind=cores | asynchronous progress"
+log "MPI $ranks ranks | srun --mpi=$SLURM_MPI_TYPE --cpu-bind=cores | rank 0 local progress"
 {
     cluster_case 12 '' per_component Test_RuntimeTest 160801 '' RuntimeTest_LaplacePoisson_HeightPlus1km.csv
 } > "$job_log/Plan.txt"

@@ -287,8 +287,5 @@ int main(int argc, char** argv) {
     free(Vzzy);
     free(Vzzz);
 
-    Tesseroid::mpi::stage(rank, "finalizing MPI");
-    MPI_Finalize();
-
-    return 0;
+    return Tesseroid::mpi::finalize(rank);
 }

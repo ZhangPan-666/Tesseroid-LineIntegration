@@ -1945,7 +1945,7 @@ inline void MassShellIntegrationMPI(
     std::array<std::vector<double>, 20> local;
     for (auto& values : local)
         values.resize(local_count);
-    MpiProgress progress(NumPoint, rank, processes);
+    RankZeroProgress progress(rank, local_count);
     for (int i = 0; i < local_count; ++i) {
         const int p = offset + i;
         Tesseroid_GravityPointEstimate(
@@ -1958,7 +1958,6 @@ inline void MassShellIntegrationMPI(
             &local[15][i], &local[18][i], &local[19][i]);
         progress.update(i + 1);
     }
-    progress.finish(local_count);
     mpi::stage(rank, "gathering gravity results");
     const std::array<double*, 20> output{
         V, Vx, Vy, Vz, Vxx, Vxy, Vzx, Vyy, Vzy, Vzz,
@@ -2014,7 +2013,7 @@ inline void MagnetizationShellIntegrationMPI(
     std::array<std::vector<double>, 10> local;
     for (auto& values : local)
         values.resize(local_count);
-    MpiProgress progress(NumPoint, rank, processes);
+    RankZeroProgress progress(rank, local_count);
     for (int i = 0; i < local_count; ++i) {
         const int p = offset + i;
         Tesseroid_MagneticPointEstimate(
@@ -2025,7 +2024,6 @@ inline void MagnetizationShellIntegrationMPI(
             &local[8][i], &local[9][i]);
         progress.update(i + 1);
     }
-    progress.finish(local_count);
     mpi::stage(rank, "gathering magnetization results");
     const std::array<double*, 10> output{
         V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz};

@@ -111,7 +111,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    Tesseroid::mpi::barrier("input file read");
     Tesseroid::mpi::broadcast(&ReadOK, 1, MPI_INT, "input read status broadcast");
 
     if (!ReadOK) {
@@ -209,7 +208,7 @@ int main(int argc, char** argv) {
         fflush(stdout);
     }
 
-    Tesseroid::mpi::barrier("starting local computation");
+    Tesseroid::mpi::check(MPI_Barrier(MPI_COMM_WORLD), "start timing");
     const auto start = std::chrono::high_resolution_clock::now();
     Tesseroid::MassShellIntegrationMPI(Lons, Lone, Lats, Late, dLon, dLat, R2, R1, rho, NumCoordinates, Latitude,
                                        Longitude, Radius, AbsTol, RelTol, V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz,
@@ -288,9 +287,5 @@ int main(int argc, char** argv) {
     free(Vzzy);
     free(Vzzz);
 
-    Tesseroid::mpi::barrier("result output completion");
-    Tesseroid::mpi::stage(rank, "finalizing MPI");
-    MPI_Finalize();
-
-    return 0;
+    return Tesseroid::mpi::finalize(rank);
 }

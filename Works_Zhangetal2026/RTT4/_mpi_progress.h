@@ -12,6 +12,9 @@ namespace Tesseroid {
 namespace mpi {
 
 inline void stage(int rank, const char* message) {
+#ifdef RTT4_CALL
+    rtt4_trace::note("phase", message);
+#endif
     if (rank == 0) {
         std::printf("[MPI] %s\n", message);
         std::fflush(stdout);
@@ -45,6 +48,9 @@ inline void gather(const void* local, int count, MPI_Datatype type, void* output
                    int part = 1, int parts = 1, double* barrier_seconds = nullptr) {
     int rank = 0;
     check(MPI_Comm_rank(MPI_COMM_WORLD, &rank), operation);
+#ifdef RTT4_CALL
+    rtt4_trace::note("field", operation, part);
+#endif
     if (rank == 0) {
         std::printf("[MPI] %s %d/%d | entering MPI_Barrier\n", operation, part, parts);
         std::fflush(stdout);
@@ -85,11 +91,10 @@ public:
         if (count_ == 0) return;
         const int reached = static_cast<int>(100LL * completed / count_);
         if (next_percent_ > reached) return;
-        while (next_percent_ <= reached) {
-            std::printf("[progress %s] %3d%% threshold | %d/%d %s points completed\n",
-                        global_ ? "all ranks" : "rank 0", next_percent_++, completed, count_,
-                        global_ ? "global" : "local");
-        }
+        next_percent_ = reached + 1;
+        std::printf("[progress %s] %3d%% | %d/%d %s points completed\n",
+                    global_ ? "all ranks" : "rank 0", reached, completed, count_,
+                    global_ ? "global" : "local");
         std::fflush(stdout);
     }
 

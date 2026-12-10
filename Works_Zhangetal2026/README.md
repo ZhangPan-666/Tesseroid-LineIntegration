@@ -22,3 +22,5 @@ The snapshot lacks an exact source-version link for some archived runs. Those ar
 ## Slurm runs
 
 RunTimeTest1–3, Test2, RTT4 and RTT5 each have their own job script and source files. Upload the contents of the chosen directory to the working directory in its Slurm directives and run `sbatch run.pbs`. For packages with external model or observation inputs, use the exact filenames and SHA-256 values in that directory's `Cluster*.sha256`. Large model binaries are distributed separately. RTT5 requires only its own communication-test files. [Numerical verification](../Tests/numerical_stability.md)
+
+The four production MPI experiments statically partition observations and report rank 0 local progress. See the [cluster operating notes](MUSTClusterREADME.md) for submission and completion checks.
