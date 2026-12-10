@@ -27,7 +27,7 @@ if errorlevel 1 (
 
 icx-cl /nologo /LD /MD /Qopenmp ^
     "%FUNCTIONS_DIR%tli_lineintegration_mex.obj" ^
-    /link /OUT:"%FUNCTIONS_DIR%tli_lineintegration_mex.mexw64" ^
+    /link /IMPLIB:"%FUNCTIONS_DIR%tli_lineintegration_mex.lib" /OUT:"%FUNCTIONS_DIR%tli_lineintegration_mex.mexw64" ^
     /LIBPATH:"%TLI_MATLAB_ROOT%\extern\lib\win64\microsoft" ^
     libmex.lib libmx.lib /EXPORT:mexFunction
 

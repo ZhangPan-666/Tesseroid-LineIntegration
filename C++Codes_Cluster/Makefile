@@ -3,16 +3,20 @@ SHELL := /bin/bash
 CXX = mpicxx
 STD = -std=c++17
 OPT = -O2 -m64
+FPFLAGS =
 CPPFLAGS = -I.
-CXXFLAGS = $(OPT) $(STD)  $(CPPFLAGS)
-LDFLAGS = 
+CXXFLAGS = $(OPT) $(STD) $(FPFLAGS) $(CPPFLAGS)
 
 PROGS = \
   Work1_GravityEstimateMPI \
   Work1_MagneticEstimateMPI
 
 HEADERS = \
+  _TLI_forward_file.h \
   _TLI_estimate.h \
+  _TLI_near_field.h \
+  _TLI_gauss_legendre.h \
+  _TLI_precision.h \
   _TLI_integralkernel.h \
   _integral.h
 
@@ -20,10 +24,10 @@ HEADERS = \
 
 all: $(PROGS)
 
-Work1_GravityEstimateMPI: Work1_GravityEstimateMPI.cpp $(HEADERS)
+Work1_GravityEstimateMPI: Work1_GravityEstimateMPI.cpp $(HEADERS) Makefile
 	$(CXX) $(CXXFLAGS) "$<" -o "$@" $(LDFLAGS)
 
-Work1_MagneticEstimateMPI: Work1_MagneticEstimateMPI.cpp $(HEADERS)
+Work1_MagneticEstimateMPI: Work1_MagneticEstimateMPI.cpp $(HEADERS) Makefile
 	$(CXX) $(CXXFLAGS) "$<" -o "$@" $(LDFLAGS)
 
 clean:

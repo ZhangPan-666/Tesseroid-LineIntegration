@@ -14,6 +14,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef TLI_ENABLE_MPI
+#include <mpi.h>
+#endif
+
 #if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
 #include <omp.h>
 #endif
@@ -132,45 +136,6 @@ inline std::size_t index(const Grid& g, std::size_t ilon, std::size_t ilat) {
     return ilon * g.nlat + ilat;
 }
 
-inline double interpolate_row(const Grid& g, const std::vector<double>& f,
-                              std::size_t row, double lon_deg) {
-    double u = (lon_deg - g.lon_first_deg) / g.dlon_deg;
-    if (g.global_lon) {
-        u = std::fmod(u, static_cast<double>(g.nlon));
-        if (u < 0.0)
-            u += static_cast<double>(g.nlon);
-        const std::size_t i0 = static_cast<std::size_t>(std::floor(u)) % g.nlon;
-        const std::size_t i1 = (i0 + 1) % g.nlon;
-        const double t = u - std::floor(u);
-        return std::fma(t, f[index(g, i1, row)] - f[index(g, i0, row)],
-                        f[index(g, i0, row)]);
-    }
-
-    if (u <= 0.0)
-        return f[index(g, 0, row)];
-    if (u >= static_cast<double>(g.nlon - 1))
-        return f[index(g, g.nlon - 1, row)];
-    const std::size_t i0 = static_cast<std::size_t>(std::floor(u));
-    const double t = u - static_cast<double>(i0);
-    return std::fma(t, f[index(g, i0 + 1, row)] - f[index(g, i0, row)],
-                    f[index(g, i0, row)]);
-}
-
-inline double interpolate_column(const Grid& g, const std::vector<double>& f,
-                                 std::size_t column, double lat_deg) {
-    double u = (lat_deg - g.lat_first_deg) / g.dlat_deg;
-    if (u <= 0.0)
-        return f[index(g, column, 0)];
-    if (u >= static_cast<double>(g.nlat - 1))
-        return f[index(g, column, g.nlat - 1)];
-
-    const std::size_t j0 = static_cast<std::size_t>(std::floor(u));
-    const double lat0=g.lat_first_deg+static_cast<double>(j0)*g.dlat_deg;
-    const double t=sphinterp::latitude_fraction(lat_deg,lat0,g.dlat_deg);
-    return std::fma(t, f[index(g, column, j0 + 1)] - f[index(g, column, j0)],
-                    f[index(g, column, j0)]);
-}
-
 struct State {
     double r2 = 0.0;
     double r1 = 0.0;
@@ -183,24 +148,6 @@ struct AngularRectangle {
     double lat1 = 0.0;
     double lat2 = 0.0;
 };
-
-inline State row_state(const Grid& g, const std::vector<double>& r2,
-                       const std::vector<double>& r1,
-                       const std::vector<double>& rho, std::size_t row,
-                       double lon_deg) {
-    return {interpolate_row(g, r2, row, lon_deg),
-            interpolate_row(g, r1, row, lon_deg),
-            interpolate_row(g, rho, row, lon_deg)};
-}
-
-inline State column_state(const Grid& g, const std::vector<double>& r2,
-                          const std::vector<double>& r1,
-                          const std::vector<double>& rho, std::size_t column,
-                          double lat_deg) {
-    return {interpolate_column(g, r2, column, lat_deg),
-            interpolate_column(g, r1, column, lat_deg),
-            interpolate_column(g, rho, column, lat_deg)};
-}
 
 struct RowInterpolation {
     std::size_t i0 = 0;
@@ -216,7 +163,8 @@ inline RowInterpolation prepare_row_interpolation(const Grid& g,
         if (u < 0.0)
             u += static_cast<double>(g.nlon);
         const std::size_t i0 = static_cast<std::size_t>(std::floor(u));
-        return {i0, (i0 + 1) % g.nlon, u - static_cast<double>(i0)};
+        const std::size_t left = i0 == g.nlon ? 0 : i0;
+        return {left, left + 1 == g.nlon ? 0 : left + 1, u - static_cast<double>(i0)};
     }
     if (u <= 0.0)
         return {0, 0, 0.0};
@@ -249,6 +197,7 @@ inline double interpolate_prepared(const Grid& g,
                                    const RowInterpolation& interpolation,
                                    std::size_t row) {
     const double a = field[index(g, interpolation.i0, row)];
+    if (interpolation.i0 == interpolation.i1) return a;
     const double b = field[index(g, interpolation.i1, row)];
     return std::fma(interpolation.t, b - a, a);
 }
@@ -258,6 +207,7 @@ inline double interpolate_prepared(const Grid& g,
                                    const ColumnInterpolation& interpolation,
                                    std::size_t column) {
     const double a = field[index(g, column, interpolation.j0)];
+    if (interpolation.j0 == interpolation.j1) return a;
     const double b = field[index(g, column, interpolation.j1)];
     return std::fma(interpolation.t, b - a, a);
 }
@@ -298,7 +248,7 @@ inline double interpolate_row_smooth(const Grid& g,
         ? g.nlon >= 3
         : knot > 0 && knot + 1 < static_cast<long long>(g.nlon);
     if (!valid || std::abs(u - static_cast<double>(knot)) > half_width)
-        return interpolate_row(g, field, row, lon_deg);
+        return interpolate_prepared(g, field, prepare_row_interpolation(g, lon_deg), row);
 
     auto value = [&](long long column) {
         const std::size_t i = g.global_lon
@@ -1325,7 +1275,7 @@ inline Values point_estimate_configuration(
         const auto function = [&](double longitude) {
             const State outside = row >= 0
                 ? row_state(g, r2, r1, rho, static_cast<std::size_t>(row),
-                            longitude / degree)
+                            prepare_row_interpolation(g, longitude / degree))
                 : State{};
             return outside_positive
                 ? prepared_jump_vector(prepared, outside, State{}, longitude)
@@ -1350,7 +1300,7 @@ inline Values point_estimate_configuration(
             const State outside = column >= 0
                 ? column_state(g, r2, r1, rho,
                                static_cast<std::size_t>(column),
-                               latitude / degree)
+                               prepare_column_interpolation(g, latitude / degree))
                 : State{};
             return outside_positive
                 ? prepared_jump_vector(prepared, outside, State{}, latitude)
@@ -1448,13 +1398,12 @@ inline State point_state(const Grid& g, const std::vector<double>& r2,
                          const std::vector<double>& r1,
                          const std::vector<double>& rho,
                          double lon_deg, double lat_deg) {
+    const auto longitude = prepare_row_interpolation(g, lon_deg);
     const ColumnInterpolation latitude =
         prepare_column_interpolation(g, lat_deg);
     auto interpolate = [&](const std::vector<double>& field) {
-        const double south = interpolate_row(
-            g, field, latitude.j0, lon_deg);
-        const double north = interpolate_row(
-            g, field, latitude.j1, lon_deg);
+        const double south = interpolate_prepared(g, field, longitude, latitude.j0);
+        const double north = interpolate_prepared(g, field, longitude, latitude.j1);
         return std::fma(latitude.t, north - south, south);
     };
     return {interpolate(r2), interpolate(r1), interpolate(rho)};
@@ -1621,58 +1570,39 @@ inline Values point_estimate(
     return result;
 }
 
+inline constexpr std::array<std::size_t, 20> canonical_order{{
+    0, 1, 2, 3, 4, 5, 7, 6, 8, 9,
+    10, 11, 12, 14, 13, 16, 17, 15, 18, 19}};
+
 inline void store(const Values& x, double* V, double* Vx, double* Vy,
                   double* Vz, double* Vxx, double* Vxy, double* Vyy,
                   double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
                   double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx,
                   double* Vyyy, double* Vyyz, double* Vzzx, double* Vzzy,
                   double* Vzzz, std::uint32_t mask) {
-    auto put = [&](std::uint32_t bit, double* output, std::size_t k) {
-        if (output)
-            *output = (mask & bit) ? x[k] : 0.0;
-    };
-    put(MSI_V, V, 0);
-    put(MSI_Vx, Vx, 1);
-    put(MSI_Vy, Vy, 2);
-    put(MSI_Vz, Vz, 3);
-    put(MSI_Vxx, Vxx, 4);
-    put(MSI_Vxy, Vxy, 5);
-    put(MSI_Vyy, Vyy, 7);
-    put(MSI_Vzx, Vzx, 6);
-    put(MSI_Vzy, Vzy, 8);
-    put(MSI_Vzz, Vzz, 9);
-    put(MSI_Vxxx, Vxxx, 10);
-    put(MSI_Vxxy, Vxxy, 11);
-    put(MSI_Vxxz, Vxxz, 12);
-    put(MSI_Vxyz, Vxyz, 14);
-    put(MSI_Vyyx, Vyyx, 13);
-    put(MSI_Vyyy, Vyyy, 16);
-    put(MSI_Vyyz, Vyyz, 17);
-    put(MSI_Vzzx, Vzzx, 15);
-    put(MSI_Vzzy, Vzzy, 18);
-    put(MSI_Vzzz, Vzzz, 19);
+    const std::array<double*, 20> output{
+        V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz,
+        Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy, Vyyz, Vzzx, Vzzy, Vzzz};
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        if (output[i])
+            *output[i] = (mask & (1u << i)) ? x[canonical_order[i]] : 0.0;
+    }
 }
 
 inline std::size_t single_component_context(std::uint32_t mask) {
     if (mask == 0 || (mask & (mask - 1U)) != 0)
         return 20;
-    static constexpr std::array<std::size_t, 20> canonical{{
-        0, 1, 2, 3, 4, 5, 7, 6, 8, 9,
-        10, 11, 12, 14, 13, 16, 17, 15, 18, 19}};
     std::size_t bit = 0;
     while ((mask & (1U << bit)) == 0)
         ++bit;
-    return canonical[bit];
+    return canonical_order[bit];
 }
 
 inline std::uint32_t canonical_component_mask(std::uint32_t public_mask) {
-    static constexpr std::array<std::size_t, 20> canonical{{
-        0, 1, 2, 3, 4, 5, 7, 6, 8, 9,
-        10, 11, 12, 14, 13, 16, 17, 15, 18, 19}};
     std::uint32_t result = 0;
-    for (std::size_t bit = 0; bit < canonical.size(); ++bit)
+    for (std::size_t bit = 0; bit < canonical_order.size(); ++bit)
         if (public_mask & (1u << bit))
-            result |= 1u << canonical[bit];
+            result |= 1u << canonical_order[bit];
     return result;
 }
 

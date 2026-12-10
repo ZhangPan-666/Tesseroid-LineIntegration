@@ -31,6 +31,12 @@ int main(int argc, char **argv) {
             ++failures;
         }
     }
+    const auto global = tli_mmsi_detail::make_grid(0, 359, 0, 0, 1, 1, 360);
+    const auto seam = tli_mmsi_detail::prepare_row_interpolation(global, -std::numeric_limits<double>::epsilon());
+    if (seam.i0 != 0 || seam.i1 != 1 || seam.t != 0) {
+        std::cerr << "Invalid longitude interpolation at the periodic seam\n";
+        ++failures;
+    }
     const std::vector<double> one{7.0};
     FixedMatrix<1, 1> lon{}, lat{}, a{}, b{}, c{};
     sphinterp::SphBilinearInterp(0, 0, 0, 0, 1, 1, one, one, one, lon, lat, 2, 3, 2, 3, a, b, c);

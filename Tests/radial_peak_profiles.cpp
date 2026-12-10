@@ -40,7 +40,7 @@ int main(int argc,char**argv){
     const Prism prism{latc-h,latc+h,lonc-h,lonc+h,6341.2,6371.2,1};
     const std::array<int,4> ci{0,3,9,19};
     for(EdgeKind kind:{EdgeKind::Latitude,EdgeKind::Longitude})
-    for(const auto hg:std::array<std::pair<double,double>,4>{{{.001,1e-6},{.001,1e-3},{.1,1e-3},{10,.1}}}){
+    for(const auto& hg:std::array<std::pair<double,double>,4>{{{.001,1e-6},{.001,1e-3},{.1,1e-3},{10,.1}}}){
         const double a=kind==EdgeKind::Latitude?prism.lon1:prism.lat1;
         const double b=kind==EdgeKind::Latitude?prism.lon2:prism.lat2;
         const double fixed=kind==EdgeKind::Latitude?prism.lat2:prism.lon2;
@@ -59,7 +59,7 @@ int main(int argc,char**argv){
         x.push_back(a);x.push_back(b);x.push_back(geometric);x.push_back(coordinate);
         std::sort(x.begin(),x.end());x.erase(std::unique(x.begin(),x.end()),x.end());
         std::array<std::vector<double>,20> single,paired;
-        for(auto&v:single)v.reserve(x.size());for(auto&v:paired)v.reserve(x.size());
+        for(int k:ci){single[k].reserve(x.size());paired[k].reserve(x.size());}
         for(double z:x){
             const auto s=kernel_all(prism,point,edge,z),p=paired_kernel_all(prism,point,kind,z);
             for(int k:ci){single[k].push_back(s[k]);paired[k].push_back(p[k]);}

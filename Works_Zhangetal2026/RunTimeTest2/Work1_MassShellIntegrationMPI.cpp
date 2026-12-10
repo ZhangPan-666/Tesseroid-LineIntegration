@@ -1,27 +1,25 @@
 ﻿#include "_tesseroid_MSI.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
+#include <limits>
 
 int main(int argc, char** argv) {
     int rank, nprocs;
     int NumLon, NumLat, NumCoordinates;
-    long long NumModel;
+    long long NumModel = 0;
 
     double AbsTol, RelTol;
     double Lons, Lone, Lats, Late, dLon, dLat;
 
-    double *R1, *R2, *rho;
-    double *Longitude, *Latitude, *Radius;
-    double *V, *Vx, *Vy, *Vz, *Vxx, *Vxy, *Vyy, *Vzx, *Vzy, *Vzz, *Vxxx, *Vxxy, *Vxxz, *Vxyz, *Vyyx, *Vyyy, *Vyyz,
-        *Vzzx, *Vzzy, *Vzzz;
+    double *R1 = nullptr, *R2 = nullptr, *rho = nullptr;
+    double *Longitude = nullptr, *Latitude = nullptr, *Radius = nullptr;
 
-    char ParametersFile[1024] = "MSIG.ForPar";
-    char ResultsFile[1024] = "ResultG.dat";
-
-    FILE* fp_Parameters;
-    FILE* fp_Results;
+    constexpr char ParametersFile[] = "MSIG.ForPar";
+    constexpr char ResultsFile[] = "ResultG.dat";
 
     if (MPI_Init(&argc, &argv) != MPI_SUCCESS)
         return 1;
@@ -30,21 +28,10 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     Tesseroid::mpi::stage(rank, "reading input parameters");
 
-    R1 = NULL;
-    R2 = NULL;
-    rho = NULL;
-    Longitude = NULL;
-    Latitude = NULL;
-    Radius = NULL;
-    V = NULL;
-    Vx = Vy = Vz = NULL;
-    Vxx = Vxy = Vyy = Vzx = Vzy = Vzz = NULL;
-    Vxxx = Vxxy = Vxxz = Vxyz = Vyyx = Vyyy = Vyyz = Vzzx = Vzzy = Vzzz = NULL;
-
     int ReadOK = 1;
 
     if (rank == 0) {
-        fp_Parameters = fopen(ParametersFile, "rb");
+        FILE* fp_Parameters = fopen(ParametersFile, "rb");
 
         if (fp_Parameters == NULL) {
             printf("\nError: failed to open parameter file.\n");
@@ -57,7 +44,11 @@ int main(int argc, char** argv) {
                 fread(&Lons, 8, 1, fp_Parameters) != 1 || fread(&Lone, 8, 1, fp_Parameters) != 1 ||
                 fread(&Lats, 8, 1, fp_Parameters) != 1 || fread(&Late, 8, 1, fp_Parameters) != 1 ||
                 fread(&dLon, 8, 1, fp_Parameters) != 1 || fread(&dLat, 8, 1, fp_Parameters) != 1 ||
-                fread(&NumLon, 4, 1, fp_Parameters) != 1 || fread(&NumLat, 4, 1, fp_Parameters) != 1) {
+                fread(&NumLon, 4, 1, fp_Parameters) != 1 || fread(&NumLat, 4, 1, fp_Parameters) != 1 ||
+                NumLon <= 0 || NumLat <= 0 || !(dLon > 0 && dLat > 0) ||
+                std::round((Lone - Lons) / dLon) != NumLon - 1 ||
+                std::round((Late - Lats) / dLat) != NumLat - 1 ||
+                static_cast<long long>(NumLon) * NumLat > std::numeric_limits<int>::max()) {
                 printf("\nError: failed to read parameter file header.\n");
                 ReadOK = 0;
             }
@@ -80,7 +71,7 @@ int main(int argc, char** argv) {
             if (fread(R2, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
                 fread(R1, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
                 fread(rho, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
-                fread(&NumCoordinates, 4, 1, fp_Parameters) != 1) {
+                fread(&NumCoordinates, 4, 1, fp_Parameters) != 1 || NumCoordinates <= 0) {
                 printf("\nError: failed to read model data.\n");
                 ReadOK = 0;
             }
@@ -114,12 +105,7 @@ int main(int argc, char** argv) {
     Tesseroid::mpi::broadcast(&ReadOK, 1, MPI_INT, "input read status broadcast");
 
     if (!ReadOK) {
-        free(R1);
-        free(R2);
-        free(rho);
-        free(Longitude);
-        free(Latitude);
-        free(Radius);
+        for (double* column : {R1, R2, rho, Longitude, Latitude, Radius}) std::free(column);
         MPI_Finalize();
         return 1;
     }
@@ -138,50 +124,15 @@ int main(int argc, char** argv) {
     Tesseroid::mpi::broadcast(&NumLat, 1, MPI_INT, "input parameters broadcast");
     Tesseroid::mpi::broadcast(&NumCoordinates, 1, MPI_INT, "input parameters broadcast");
 
-    NumModel = static_cast<long long>(NumLon) * static_cast<long long>(NumLat);
-
-    if (rank != 0) {
-        R1 = (double*)malloc(sizeof(double) * NumModel);
-        R2 = (double*)malloc(sizeof(double) * NumModel);
-        rho = (double*)malloc(sizeof(double) * NumModel);
-
-        Longitude = (double*)malloc(sizeof(double) * NumCoordinates);
-        Latitude = (double*)malloc(sizeof(double) * NumCoordinates);
-        Radius = (double*)malloc(sizeof(double) * NumCoordinates);
-    }
-
-    if (R1 == NULL || R2 == NULL || rho == NULL || Longitude == NULL || Latitude == NULL || Radius == NULL) {
-        Tesseroid::mpi::fail("model and observation allocation", "out of memory");
-    }
-
-    V = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    Vx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vz = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    Vxx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vxy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vyy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzz = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    Vxxx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vxxy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vxxz = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vxyz = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vyyx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vyyy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vyyz = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzzx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzzy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzzz = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    if (V == NULL || Vx == NULL || Vy == NULL || Vz == NULL || Vxx == NULL || Vxy == NULL || Vyy == NULL ||
-        Vzx == NULL || Vzy == NULL || Vzz == NULL || Vxxx == NULL || Vxxy == NULL || Vxxz == NULL || Vxyz == NULL ||
-        Vyyx == NULL || Vyyy == NULL || Vyyz == NULL || Vzzx == NULL || Vzzy == NULL || Vzzz == NULL) {
-        Tesseroid::mpi::fail("result allocation", "out of memory");
+    std::array<double*, 20> field{};
+    if (rank == 0) {
+        for (auto& column : field) {
+            column = static_cast<double*>(std::malloc(sizeof(double) * NumCoordinates));
+            if (!column) {
+                std::fprintf(stderr, "Cannot allocate result columns.\n");
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+            }
+        }
     }
 
     if (rank == 0) {
@@ -211,8 +162,10 @@ int main(int argc, char** argv) {
     Tesseroid::mpi::check(MPI_Barrier(MPI_COMM_WORLD), "start timing");
     const auto start = std::chrono::high_resolution_clock::now();
     Tesseroid::MassShellIntegrationMPI(Lons, Lone, Lats, Late, dLon, dLat, R2, R1, rho, NumCoordinates, Latitude,
-                                       Longitude, Radius, AbsTol, RelTol, V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz,
-                                       Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy, Vyyz, Vzzx, Vzzy, Vzzz);
+                                       Longitude, Radius, AbsTol, RelTol,
+        field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
+        field[8], field[9], field[10], field[11], field[12], field[13], field[14], field[15],
+        field[16], field[17], field[18], field[19]);
 
     const double localElapsed = std::chrono::duration<double>(
         std::chrono::high_resolution_clock::now() - start).count();
@@ -222,70 +175,22 @@ int main(int argc, char** argv) {
 
     Tesseroid::mpi::stage(rank, "writing gravity results");
     if (rank == 0) {
-        fp_Results = fopen(ResultsFile, "wb");
-
-        if (fp_Results == NULL) {
-            printf("\nError: failed to open result file.\n");
-        } else {
-            if (fwrite(&NumCoordinates, 4, 1, fp_Results) != 1 ||
-                fwrite(Longitude, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Latitude, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Radius, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(V, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vyy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxxx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxxy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxxz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxyz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vyyx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vyyy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vyyz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzzx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzzy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzzz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates) {
-                printf("\nError: failed to write result file.\n");
-            }
-
-            fclose(fp_Results);
+        FILE* file = std::fopen(ResultsFile, "wb");
+        const auto count = static_cast<std::size_t>(NumCoordinates);
+        bool ok = file && std::fwrite(&NumCoordinates, sizeof(NumCoordinates), 1, file) == 1;
+        for (const double* column : {Longitude, Latitude, Radius})
+            ok = ok && std::fwrite(column, sizeof(double), count, file) == count;
+        for (const double* column : field)
+            ok = ok && std::fwrite(column, sizeof(double), count, file) == count;
+        if (file && std::fclose(file) != 0) ok = false;
+        if (!ok) {
+            std::fprintf(stderr, "Failed to write %s.\n", ResultsFile);
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
         }
     }
 
-    free(R1);
-    free(R2);
-    free(rho);
-
-    free(Longitude);
-    free(Latitude);
-    free(Radius);
-
-    free(V);
-    free(Vx);
-    free(Vy);
-    free(Vz);
-    free(Vxx);
-    free(Vxy);
-    free(Vyy);
-    free(Vzx);
-    free(Vzy);
-    free(Vzz);
-    free(Vxxx);
-    free(Vxxy);
-    free(Vxxz);
-    free(Vxyz);
-    free(Vyyx);
-    free(Vyyy);
-    free(Vyyz);
-    free(Vzzx);
-    free(Vzzy);
-    free(Vzzz);
+    for (double* column : {R1, R2, rho, Longitude, Latitude, Radius}) std::free(column);
+    for (double* column : field) std::free(column);
 
     return Tesseroid::mpi::finalize(rank);
 }

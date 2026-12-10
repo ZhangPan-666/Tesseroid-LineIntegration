@@ -668,8 +668,9 @@ inline std::array<double,20> coordinate(
     return sum;
 }
 
-inline void store(const std::array<double,20>& value,
-                  const OutputPointers& output,int i){
+template<std::size_t N>
+inline void store(const std::array<double,N>& value,
+                  const std::array<double*,N>& output,int i){
     for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
 }
 
@@ -717,11 +718,6 @@ inline std::array<double,10> magnetic_coordinate(
     }
     for(std::size_t k=0;k<sum.size();++k)sum[k]+=correction[k];
     return sum;
-}
-
-inline void store(const std::array<double,10>& value,
-                  const MagneticOutputPointers& output,int i){
-    for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
 }
 
 } // namespace work_detail

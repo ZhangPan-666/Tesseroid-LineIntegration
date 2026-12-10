@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
-#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,9 +21,8 @@ constexpr std::array<std::size_t, 20> gravity_output_order{{
 }};
 
 struct MatrixView {
-    const double* data = nullptr;
-    mwSize rows = 0;
-    mwSize columns = 0;
+    const double* data;
+    mwSize rows;
 
     double operator()(mwSize row, mwSize column) const {
         return data[row + rows * column];
@@ -51,8 +49,8 @@ MatrixView real_double_matrix(const mxArray* value, mwSize columns,
     require(mxGetNumberOfDimensions(value) == 2 && mxGetN(value) == columns,
             "TesseroidLineIntegration:InvalidSize",
             std::string(argument_name) + " must have exactly " +
-                std::to_string(static_cast<unsigned long long>(columns)) + " columns.");
-    return MatrixView{mxGetPr(value), mxGetM(value), mxGetN(value)};
+                std::to_string(columns) + " columns.");
+    return {mxGetPr(value), mxGetM(value)};
 }
 
 double nonnegative_scalar(const mxArray* value, const char* argument_name) {
@@ -91,7 +89,6 @@ bool logical_scalar(const mxArray* value) {
 
 struct Diagnostics {
     std::atomic<std::size_t> nonconverged{0};
-    std::mutex mutex;
     std::string first_message;
 
     void inspect(const std::vector<Tesseroid::EstimateInfo>& result,
@@ -108,7 +105,7 @@ struct Diagnostics {
                         << ", value=" << item.value << ".";
                 throw std::runtime_error(message.str());
             }
-            if (!item.converged) {
+            if (!item.converged && nonconverged.fetch_add(1, std::memory_order_relaxed) == 0) {
                 std::ostringstream message;
                 message << "Point "
                         << static_cast<unsigned long long>(point_index + 1)
@@ -117,11 +114,7 @@ struct Diagnostics {
                         << ", component " << Tesseroid::component_name(item.component)
                         << ": estimated error=" << item.error
                         << ", value=" << item.value << ".";
-                nonconverged.fetch_add(1, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(mutex);
-                if (first_message.empty()) {
-                    first_message = message.str();
-                }
+                first_message = message.str();
             }
         }
     }
@@ -189,7 +182,6 @@ template <std::size_t N, class Evaluator>
 void evaluate_points(mwSize point_count, bool parallel, Evaluator&& evaluator,
                      const std::array<double*, N>& output) {
     std::atomic<bool> failed{false};
-    std::mutex error_mutex;
     std::string error_message;
 
     auto evaluate_one = [&](mwSize point_index) {
@@ -202,12 +194,10 @@ void evaluate_points(mwSize point_count, bool parallel, Evaluator&& evaluator,
                 output[component][point_index] = value[component];
             }
         } catch (const std::exception& error) {
-            std::lock_guard<std::mutex> lock(error_mutex);
             if (!failed.exchange(true)) {
                 error_message = error.what();
             }
         } catch (...) {
-            std::lock_guard<std::mutex> lock(error_mutex);
             if (!failed.exchange(true)) {
                 error_message = "Unknown C++ exception.";
             }

@@ -136,45 +136,6 @@ inline std::size_t index(const Grid& g, std::size_t ilon, std::size_t ilat) {
     return ilon * g.nlat + ilat;
 }
 
-inline double interpolate_row(const Grid& g, const std::vector<double>& f,
-                              std::size_t row, double lon_deg) {
-    double u = (lon_deg - g.lon_first_deg) / g.dlon_deg;
-    if (g.global_lon) {
-        u = std::fmod(u, static_cast<double>(g.nlon));
-        if (u < 0.0)
-            u += static_cast<double>(g.nlon);
-        const std::size_t i0 = static_cast<std::size_t>(std::floor(u)) % g.nlon;
-        const std::size_t i1 = (i0 + 1) % g.nlon;
-        const double t = u - std::floor(u);
-        return std::fma(t, f[index(g, i1, row)] - f[index(g, i0, row)],
-                        f[index(g, i0, row)]);
-    }
-
-    if (u <= 0.0)
-        return f[index(g, 0, row)];
-    if (u >= static_cast<double>(g.nlon - 1))
-        return f[index(g, g.nlon - 1, row)];
-    const std::size_t i0 = static_cast<std::size_t>(std::floor(u));
-    const double t = u - static_cast<double>(i0);
-    return std::fma(t, f[index(g, i0 + 1, row)] - f[index(g, i0, row)],
-                    f[index(g, i0, row)]);
-}
-
-inline double interpolate_column(const Grid& g, const std::vector<double>& f,
-                                 std::size_t column, double lat_deg) {
-    double u = (lat_deg - g.lat_first_deg) / g.dlat_deg;
-    if (u <= 0.0)
-        return f[index(g, column, 0)];
-    if (u >= static_cast<double>(g.nlat - 1))
-        return f[index(g, column, g.nlat - 1)];
-
-    const std::size_t j0 = static_cast<std::size_t>(std::floor(u));
-    const double lat0=g.lat_first_deg+static_cast<double>(j0)*g.dlat_deg;
-    const double t=sphinterp::latitude_fraction(lat_deg,lat0,g.dlat_deg);
-    return std::fma(t, f[index(g, column, j0 + 1)] - f[index(g, column, j0)],
-                    f[index(g, column, j0)]);
-}
-
 struct State {
     double r2 = 0.0;
     double r1 = 0.0;
@@ -187,24 +148,6 @@ struct AngularRectangle {
     double lat1 = 0.0;
     double lat2 = 0.0;
 };
-
-inline State row_state(const Grid& g, const std::vector<double>& r2,
-                       const std::vector<double>& r1,
-                       const std::vector<double>& rho, std::size_t row,
-                       double lon_deg) {
-    return {interpolate_row(g, r2, row, lon_deg),
-            interpolate_row(g, r1, row, lon_deg),
-            interpolate_row(g, rho, row, lon_deg)};
-}
-
-inline State column_state(const Grid& g, const std::vector<double>& r2,
-                          const std::vector<double>& r1,
-                          const std::vector<double>& rho, std::size_t column,
-                          double lat_deg) {
-    return {interpolate_column(g, r2, column, lat_deg),
-            interpolate_column(g, r1, column, lat_deg),
-            interpolate_column(g, rho, column, lat_deg)};
-}
 
 struct RowInterpolation {
     std::size_t i0 = 0;
@@ -220,7 +163,8 @@ inline RowInterpolation prepare_row_interpolation(const Grid& g,
         if (u < 0.0)
             u += static_cast<double>(g.nlon);
         const std::size_t i0 = static_cast<std::size_t>(std::floor(u));
-        return {i0, (i0 + 1) % g.nlon, u - static_cast<double>(i0)};
+        const std::size_t left = i0 == g.nlon ? 0 : i0;
+        return {left, left + 1 == g.nlon ? 0 : left + 1, u - static_cast<double>(i0)};
     }
     if (u <= 0.0)
         return {0, 0, 0.0};
@@ -253,6 +197,7 @@ inline double interpolate_prepared(const Grid& g,
                                    const RowInterpolation& interpolation,
                                    std::size_t row) {
     const double a = field[index(g, interpolation.i0, row)];
+    if (interpolation.i0 == interpolation.i1) return a;
     const double b = field[index(g, interpolation.i1, row)];
     return std::fma(interpolation.t, b - a, a);
 }
@@ -262,6 +207,7 @@ inline double interpolate_prepared(const Grid& g,
                                    const ColumnInterpolation& interpolation,
                                    std::size_t column) {
     const double a = field[index(g, column, interpolation.j0)];
+    if (interpolation.j0 == interpolation.j1) return a;
     const double b = field[index(g, column, interpolation.j1)];
     return std::fma(interpolation.t, b - a, a);
 }
@@ -302,7 +248,7 @@ inline double interpolate_row_smooth(const Grid& g,
         ? g.nlon >= 3
         : knot > 0 && knot + 1 < static_cast<long long>(g.nlon);
     if (!valid || std::abs(u - static_cast<double>(knot)) > half_width)
-        return interpolate_row(g, field, row, lon_deg);
+        return interpolate_prepared(g, field, prepare_row_interpolation(g, lon_deg), row);
 
     auto value = [&](long long column) {
         const std::size_t i = g.global_lon
@@ -1329,7 +1275,7 @@ inline Values point_estimate_configuration(
         const auto function = [&](double longitude) {
             const State outside = row >= 0
                 ? row_state(g, r2, r1, rho, static_cast<std::size_t>(row),
-                            longitude / degree)
+                            prepare_row_interpolation(g, longitude / degree))
                 : State{};
             return outside_positive
                 ? prepared_jump_vector(prepared, outside, State{}, longitude)
@@ -1354,7 +1300,7 @@ inline Values point_estimate_configuration(
             const State outside = column >= 0
                 ? column_state(g, r2, r1, rho,
                                static_cast<std::size_t>(column),
-                               latitude / degree)
+                               prepare_column_interpolation(g, latitude / degree))
                 : State{};
             return outside_positive
                 ? prepared_jump_vector(prepared, outside, State{}, latitude)
@@ -1452,13 +1398,12 @@ inline State point_state(const Grid& g, const std::vector<double>& r2,
                          const std::vector<double>& r1,
                          const std::vector<double>& rho,
                          double lon_deg, double lat_deg) {
+    const auto longitude = prepare_row_interpolation(g, lon_deg);
     const ColumnInterpolation latitude =
         prepare_column_interpolation(g, lat_deg);
     auto interpolate = [&](const std::vector<double>& field) {
-        const double south = interpolate_row(
-            g, field, latitude.j0, lon_deg);
-        const double north = interpolate_row(
-            g, field, latitude.j1, lon_deg);
+        const double south = interpolate_prepared(g, field, longitude, latitude.j0);
+        const double north = interpolate_prepared(g, field, longitude, latitude.j1);
         return std::fma(latitude.t, north - south, south);
     };
     return {interpolate(r2), interpolate(r1), interpolate(rho)};

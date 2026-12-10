@@ -1,59 +1,34 @@
-﻿// Run Work1 magnetization-shell integration with MPI.
-
-#include "_tesseroid_MSI.h"
+﻿#include "_tesseroid_MSI.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
-
-class Work1MagnetizationTimer {
-  public:
-    void start() { start_ = Clock::now(); }
-    double seconds() const {
-        return std::chrono::duration<double>(Clock::now() - start_).count();
-    }
-
-  private:
-    using Clock = std::chrono::high_resolution_clock;
-    std::chrono::time_point<Clock> start_;
-};
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <limits>
 
 int main(int argc, char** argv) {
     int rank, nprocs;
     int NumLon, NumLat, NumCoordinates;
-    long long NumModel;
+    long long NumModel = 0;
 
     double AbsTol, RelTol;
     double Lons, Lone, Lats, Late, dLon, dLat;
 
-    double *R1, *R2, *Mx, *My, *Mz;
-    double *Longitude, *Latitude, *Radius;
-    double *V, *Vx, *Vy, *Vz, *Vxx, *Vxy, *Vyy, *Vzx, *Vzy, *Vzz;
+    double *R1 = nullptr, *R2 = nullptr, *Mx = nullptr, *My = nullptr, *Mz = nullptr;
+    double *Longitude = nullptr, *Latitude = nullptr, *Radius = nullptr;
 
-    char ParametersFile[1024] = "MSIM.ForPar";
-    char ResultsFile[1024] = "ResultM.dat";
+    constexpr char ParametersFile[] = "MSIM.ForPar";
+    constexpr char ResultsFile[] = "ResultM.dat";
 
-    FILE* fp_Parameters;
-    FILE* fp_Results;
-
-    MPI_Init(&argc, &argv);
+    if (MPI_Init(&argc, &argv) != MPI_SUCCESS) return EXIT_FAILURE;
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-
-    R1 = NULL;
-    R2 = NULL;
-    Mx = NULL;
-    My = NULL;
-    Mz = NULL;
-    Longitude = NULL;
-    Latitude = NULL;
-    Radius = NULL;
-    V = NULL;
-    Vx = Vy = Vz = NULL;
-    Vxx = Vxy = Vyy = Vzx = Vzy = Vzz = NULL;
 
     int ReadOK = 1;
 
     if (rank == 0) {
-        fp_Parameters = fopen(ParametersFile, "rb");
+        FILE* fp_Parameters = fopen(ParametersFile, "rb");
 
         if (fp_Parameters == NULL) {
             printf("\nError: failed to open parameter file.\n");
@@ -66,7 +41,11 @@ int main(int argc, char** argv) {
                 fread(&Lons, 8, 1, fp_Parameters) != 1 || fread(&Lone, 8, 1, fp_Parameters) != 1 ||
                 fread(&Lats, 8, 1, fp_Parameters) != 1 || fread(&Late, 8, 1, fp_Parameters) != 1 ||
                 fread(&dLon, 8, 1, fp_Parameters) != 1 || fread(&dLat, 8, 1, fp_Parameters) != 1 ||
-                fread(&NumLon, 4, 1, fp_Parameters) != 1 || fread(&NumLat, 4, 1, fp_Parameters) != 1) {
+                fread(&NumLon, 4, 1, fp_Parameters) != 1 || fread(&NumLat, 4, 1, fp_Parameters) != 1 ||
+                NumLon <= 0 || NumLat <= 0 || !(dLon > 0 && dLat > 0) ||
+                std::round((Lone - Lons) / dLon) != NumLon - 1 ||
+                std::round((Late - Lats) / dLat) != NumLat - 1 ||
+                static_cast<long long>(NumLon) * NumLat > std::numeric_limits<int>::max()) {
                 printf("\nError: failed to read parameter file header.\n");
                 ReadOK = 0;
             }
@@ -93,7 +72,7 @@ int main(int argc, char** argv) {
                 fread(Mx, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
                 fread(My, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
                 fread(Mz, 8, NumModel, fp_Parameters) != (size_t)NumModel ||
-                fread(&NumCoordinates, 4, 1, fp_Parameters) != 1) {
+                fread(&NumCoordinates, 4, 1, fp_Parameters) != 1 || NumCoordinates <= 0) {
                 printf("\nError: failed to read model data.\n");
                 ReadOK = 0;
             }
@@ -127,16 +106,9 @@ int main(int argc, char** argv) {
     MPI_Bcast(&ReadOK, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
     if (!ReadOK) {
-        free(R1);
-        free(R2);
-        free(Mx);
-        free(My);
-        free(Mz);
-        free(Longitude);
-        free(Latitude);
-        free(Radius);
+        for (double* column : {R1, R2, Mx, My, Mz, Longitude, Latitude, Radius}) std::free(column);
         MPI_Finalize();
-        return 0;
+        return EXIT_FAILURE;
     }
 
     MPI_Bcast(&AbsTol, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -153,75 +125,15 @@ int main(int argc, char** argv) {
     MPI_Bcast(&NumLat, 1, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(&NumCoordinates, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-    NumModel = static_cast<long long>(NumLon) * static_cast<long long>(NumLat);
-
-    if (rank != 0) {
-        R1 = (double*)malloc(sizeof(double) * NumModel);
-        R2 = (double*)malloc(sizeof(double) * NumModel);
-        Mx = (double*)malloc(sizeof(double) * NumModel);
-        My = (double*)malloc(sizeof(double) * NumModel);
-        Mz = (double*)malloc(sizeof(double) * NumModel);
-
-        Longitude = (double*)malloc(sizeof(double) * NumCoordinates);
-        Latitude = (double*)malloc(sizeof(double) * NumCoordinates);
-        Radius = (double*)malloc(sizeof(double) * NumCoordinates);
-    }
-
-    if (R1 == NULL || R2 == NULL || Mx == NULL || My == NULL || Mz == NULL || Longitude == NULL || Latitude == NULL ||
-        Radius == NULL) {
-        if (rank == 0) {
-            printf("\nError: failed to allocate memory after MPI broadcast.\n");
+    std::array<double*, 10> field{};
+    if (rank == 0) {
+        for (auto& column : field) {
+            column = static_cast<double*>(std::malloc(sizeof(double) * NumCoordinates));
+            if (!column) {
+                std::fprintf(stderr, "Cannot allocate result columns.\n");
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+            }
         }
-        free(R1);
-        free(R2);
-        free(Mx);
-        free(My);
-        free(Mz);
-        free(Longitude);
-        free(Latitude);
-        free(Radius);
-        MPI_Finalize();
-        return 0;
-    }
-
-    V = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    Vx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vz = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    Vxx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vxy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vyy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzx = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzy = (double*)malloc(sizeof(double) * NumCoordinates);
-    Vzz = (double*)malloc(sizeof(double) * NumCoordinates);
-
-    if (V == NULL || Vx == NULL || Vy == NULL || Vz == NULL || Vxx == NULL || Vxy == NULL || Vyy == NULL ||
-        Vzx == NULL || Vzy == NULL || Vzz == NULL) {
-        if (rank == 0) {
-            printf("\nError: failed to allocate result memory.\n");
-        }
-        free(R1);
-        free(R2);
-        free(Mx);
-        free(My);
-        free(Mz);
-        free(Longitude);
-        free(Latitude);
-        free(Radius);
-        free(V);
-        free(Vx);
-        free(Vy);
-        free(Vz);
-        free(Vxx);
-        free(Vxy);
-        free(Vyy);
-        free(Vzx);
-        free(Vzy);
-        free(Vzz);
-        MPI_Finalize();
-        return 0;
     }
 
     if (rank == 0) {
@@ -252,66 +164,37 @@ int main(int argc, char** argv) {
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
-    Work1MagnetizationTimer timer;
-    timer.start();
+    const auto start = std::chrono::high_resolution_clock::now();
     Tesseroid::MagnetizationShellIntegrationMPI(Lons, Lone, Lats, Late, dLon, dLat, R2, R1, Mx, My, Mz, NumCoordinates,
-                                                Latitude, Longitude, Radius, AbsTol, RelTol, V, Vx, Vy, Vz, Vxx, Vxy,
-                                                Vyy, Vzx, Vzy, Vzz);
+                                                Latitude, Longitude, Radius, AbsTol, RelTol,
+        field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
+        field[8], field[9]);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    const double localElapsed = timer.seconds();
+    const double localElapsed = std::chrono::duration<double>(
+        std::chrono::high_resolution_clock::now() - start).count();
     double maximumElapsed = 0.0;
     MPI_Reduce(&localElapsed, &maximumElapsed, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if (rank == 0)
         printf("Work1 TLI-MMSI magnetization elapsed time: %.6f seconds\n", maximumElapsed);
 
     if (rank == 0) {
-        fp_Results = fopen(ResultsFile, "wb");
-
-        if (fp_Results == NULL) {
-            printf("\nError: failed to open result file.\n");
-        } else {
-            if (fwrite(&NumCoordinates, 4, 1, fp_Results) != 1 ||
-                fwrite(Longitude, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Latitude, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Radius, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(V, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vxy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vyy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzx, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzy, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates ||
-                fwrite(Vzz, 8, NumCoordinates, fp_Results) != (size_t)NumCoordinates) {
-                printf("\nError: failed to write result file.\n");
-            }
-
-            fclose(fp_Results);
+        FILE* file = std::fopen(ResultsFile, "wb");
+        const auto count = static_cast<std::size_t>(NumCoordinates);
+        bool ok = file && std::fwrite(&NumCoordinates, sizeof(NumCoordinates), 1, file) == 1;
+        for (const double* column : {Longitude, Latitude, Radius})
+            ok = ok && std::fwrite(column, sizeof(double), count, file) == count;
+        for (const double* column : field)
+            ok = ok && std::fwrite(column, sizeof(double), count, file) == count;
+        if (file && std::fclose(file) != 0) ok = false;
+        if (!ok) {
+            std::fprintf(stderr, "Failed to write %s.\n", ResultsFile);
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
         }
     }
 
-    free(R1);
-    free(R2);
-    free(Mx);
-    free(My);
-    free(Mz);
-
-    free(Longitude);
-    free(Latitude);
-    free(Radius);
-
-    free(V);
-    free(Vx);
-    free(Vy);
-    free(Vz);
-    free(Vxx);
-    free(Vxy);
-    free(Vyy);
-    free(Vzx);
-    free(Vzy);
-    free(Vzz);
+    for (double* column : {R1, R2, Mx, My, Mz, Longitude, Latitude, Radius}) std::free(column);
+    for (double* column : field) std::free(column);
 
     MPI_Barrier(MPI_COMM_WORLD);
     MPI_Finalize();

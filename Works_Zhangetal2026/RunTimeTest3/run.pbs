@@ -12,7 +12,6 @@
 #SBATCH --open-mode=truncate
 
 set -euo pipefail
-: "${SLURM_NTASKS:?Missing Slurm task allocation}"
 export LC_ALL=C MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PROFILE=${PROFILE:-intel} SLURM_MPI_TYPE=${SLURM_MPI_TYPE:-pmi2}
 
@@ -34,7 +33,6 @@ case "$PROFILE" in
     gnu) ;;
     *) echo "Invalid PROFILE: $PROFILE" >&2; exit 2 ;;
 esac
-
 
 root=$PWD
 ranks=${SLURM_NTASKS:?Missing Slurm task allocation}
@@ -89,22 +87,16 @@ run_case() {
     IFS='|' read -r key test spacing mode program points input output <<< "$1"
     local logfile="$job_log/$key.log"
     local target="$results/$output" status=FAILED reason= program_seconds= checksum=
-    local model= expected=$output scratch start elapsed wall temporary launch_status
+    local model="$root/$input" scratch start elapsed wall temporary launch_status
     scratch=$(mktemp -d -- "$job_log/$key.XXXXXXXX")
     start=$(date +%s%N)
     log "START $key (case $2/${#records[@]}) | working directory $scratch"
 
-    if [[ -n $input ]]; then
-        model="$root/$input"
-        case "$mode" in
-            all20|vz) ln -s -- "$model" "$scratch/MSIG.ForPar"; expected=ResultG.dat ;;
-            all10|vector) ln -s -- "$model" "$scratch/MSIM.ForPar"; expected=ResultM.dat ;;
-        esac
-    fi
+    ln -s -- "$model" "$scratch/MSIM.ForPar"
 
     if (cd -- "$scratch" && "${launcher[@]}" "$bin/$program") 2>&1 | tee "$logfile"; then
-        if program_seconds=$("$bin/validate_output" "$mode" "$points" "$scratch/$expected" "$model" "$logfile" 2>> "$logfile"); then
-            if checksum=$(sha256sum -- "$scratch/$expected") && mv -f -- "$scratch/$expected" "$target"; then
+        if program_seconds=$("$bin/validate_output" "$mode" "$points" "$scratch/ResultM.dat" "$model" "$logfile" 2>> "$logfile"); then
+            if checksum=$(sha256sum -- "$scratch/ResultM.dat") && mv -f -- "$scratch/ResultM.dat" "$target"; then
                 checksum=${checksum%% *}
                 status=OK
             else
