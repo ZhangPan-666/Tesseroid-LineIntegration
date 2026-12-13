@@ -1,70 +1,40 @@
-%% Plot Vz computed from ETOPO1 models with different grid spacings
-% TLI-MMSI port of the original
-%
-% The ResultG.dat files are produced by the TLI-MMSI cluster drivers
-%   TLI_MMSI/Work1_MassShellIntegrationMPI (all 20 quantities)
-%   TLI_MMSI/Work2_MassShellIntegrationVzMPI (Vz only)
-%
-% The Work2 driver keeps the Work1 mass-result binary layout with
-% V = Vx = Vy = NaN and Vz holding the computed values, so the Vz byte offset
-% below (4 + 6*NumCoordinates*8) is identical to the original benchmark.
+function PlotRunTimeTest2Vz(action, spacing, outFile)
+GridSpacing = [10,5,2,1,0.5,0.25,0.1,0.05];
+if nargin
+    assert(nargin==3 && strcmp(action,'prepare') && isscalar(spacing) && ismember(spacing,GridSpacing), ...
+        'Use PlotRunTimeTest2Vz or PlotRunTimeTest2Vz(''prepare'',spacing,outFile).');
+    writeGravity(spacing,outFile);
+    return
+end
 
-clc;
-clear;
-close all;
-
-%% Input
-
-GridSpacing=[10,5,2,1,0.5,0.25,0.1,0.05];
 PanelLabel={'(a)','(b)','(c)','(d)','(e)','(f)','(g)','(h)'};
 
-run('RunTimeRecord.m');
-assert(exist('RunTime','var')==1 && size(RunTime,2)>=3, ...
+DataDirectory=fullfile(fileparts(mfilename('fullpath')),'Results_RT2');
+RunTime = [];
+run(fullfile(DataDirectory,'RunTimeRecord.m'));
+assert(isequal(size(RunTime),[numel(GridSpacing),3]) && isequal(RunTime(:,1),GridSpacing(:)), ...
     'RunTimeRecord.m must define RunTime as [grid, time20, timeVz].');
 assert(all(isfinite(RunTime(:,2))) && all(isfinite(RunTime(:,3))), ...
     'RunTimeRecord.m must contain finite measured TLI-MMSI wall-clock times.');
 
-%% Read the Vz component
-
-PlotData=cell(size(GridSpacing));
-LongitudeGrid=[];
-LatitudeGrid=[];
-
-for GridIndex=1:numel(GridSpacing)
-    GridText=num2str(GridSpacing(GridIndex),'%g');
-    FileName=['Results20G_' GridText 'Degree.dat'];
-
-    [Longitude,Latitude,Vz]=ReadVzResult(FileName);
-
-    if isempty(LongitudeGrid)
-        LongitudeAxis=unique(Longitude,'stable');
-        LatitudeAxis=unique(Latitude,'stable');
-        NumLongitude=numel(LongitudeAxis);
-        NumLatitude=numel(LatitudeAxis);
-
-        assert(NumLongitude*NumLatitude==numel(Vz), ...
+for GridIndex = 1:numel(GridSpacing)
+    path = fullfile(DataDirectory,sprintf('ResultsVz_%gDegree.dat',GridSpacing(GridIndex)));
+    [lon,lat,vz] = ReadVzResult(path);
+    if GridIndex==1
+        assert(numel(unique(lon))*numel(unique(lat))==numel(vz), ...
             'The observation coordinates do not form a regular grid.');
-
-        LongitudeGrid=reshape(Longitude,NumLatitude,NumLongitude);
-        LatitudeGrid=reshape(Latitude,NumLatitude,NumLongitude);
+        Data.Longitude = lon;
+        Data.Latitude = lat;
+        PlotData = zeros(numel(vz),numel(GridSpacing));
     else
-        assert(numel(Vz)==numel(LongitudeGrid), ...
-            'The result files use different observation grids.');
+        assert(isequal(lon,Data.Longitude) && isequal(lat,Data.Latitude), ...
+            'Different observation grid in %s.',path);
     end
-
-    PlotData{GridIndex}=reshape(Vz,size(LongitudeGrid));
+    PlotData(:,GridIndex) = vz;
 end
 
-%% Shared colour range
-
-MinimumValue=+inf;
-MaximumValue=-inf;
-for GridIndex=1:numel(PlotData)
-    MinimumValue=min(MinimumValue, ...
-        min(PlotData{GridIndex},[],'all','omitnan'));
-    MaximumValue=max(MaximumValue, ...
-        max(PlotData{GridIndex},[],'all','omitnan'));
-end
+MinimumValue = min(PlotData,[],'all','omitnan');
+MaximumValue = max(PlotData,[],'all','omitnan');
 ColourSpan=MaximumValue-MinimumValue;
 if ~(isfinite(ColourSpan) && ColourSpan>0)
     ColourSpan=max(abs(MinimumValue),1);
@@ -72,22 +42,19 @@ end
 ColourRange=[MinimumValue-0.02*ColourSpan, ...
     MaximumValue+0.02*ColourSpan];
 
-ColourMap=MakeDivergingColourMap(256);
-
-%% Work1/SAGP_Contour settings
-
-GeoContourDirectory = getenv('TLI_GEOCONTOUR_DIR');
-assert(isfolder(GeoContourDirectory), 'Set TLI_GEOCONTOUR_DIR to the external map plotting assets.');
+GeoContourDirectory=getenv('TLI_GEOCONTOUR_DIR');
 addpath(GeoContourDirectory);
 
-Coordinate.LonStart=min(LongitudeGrid,[],'all');
-Coordinate.LonEnd=max(LongitudeGrid,[],'all');
-Coordinate.LatStart=min(LatitudeGrid,[],'all');
-Coordinate.LatEnd=max(LatitudeGrid,[],'all');
+Coordinate.LonStart=min(Data.Longitude,[],'all');
+Coordinate.LonEnd=max(Data.Longitude,[],'all');
+Coordinate.LatStart=min(Data.Latitude,[],'all');
+Coordinate.LatEnd=max(Data.Latitude,[],'all');
 Coordinate.dLon=0.05;
 Coordinate.dLat=0.05;
 
-Contour.ContourColorMap=ColourMap;
+Position = [-100;-25;0;25;100];
+RGB = [0 60 115;135 190 200;255 255 220;240 180 195;230 0 20];
+Contour.ContourColorMap = interp1(Position,RGB,linspace(-100,100,256),'linear')/255;
 Contour.ContourRange=ColourRange;
 
 BoundaryDirectory=fullfile(GeoContourDirectory, ...
@@ -120,13 +87,10 @@ LonLatLine.TextFont='Times New Roman';
 LonLatLine.TextWeight='normal';
 LonLatLine.TextFontSize=18;
 
-%% Plot
-
 F=figure('Color','white');
 F.Units='pixels';
 F.Position=[50,30,1650,1080];
 
-% Runtime summary above the eight spatial panels.
 RuntimeAxis=axes(F,'Position',[0.075,0.735,0.765,0.215]);
 RuntimeAxis.FontName='Times New Roman';
 RuntimeAxis.FontSize=18;
@@ -183,9 +147,7 @@ for GridIndex=1:numel(GridSpacing)
     AxisP.PositionConstraint='innerposition';
     AxisHandles(GridIndex)=AxisP;
 
-    Data.Longitude=LongitudeGrid(:);
-    Data.Latitude=LatitudeGrid(:);
-    Data.PlotData=PlotData{GridIndex}(:);
+    Data.PlotData=PlotData(:,GridIndex);
     LonLatLine.TextShow=(GridIndex==1);
     SAGP_Contour(AxisP,Data,Coordinate,Contour,Coast,LonLatLine);
 
@@ -211,20 +173,17 @@ for GridIndex=1:numel(AxisHandles)
 end
 ColourBar.FontName='Times New Roman';
 ColourBar.FontSize=18;
-ColourBar.Label.String='Scaled {\it V}_z [m\cdot s^{-2}]';
+ColourBar.Label.String='Scaled {\it V}_z [km\cdot s^{-2}]';
 ColourBar.Label.Interpreter='tex';
 ColourBar.Label.FontName='Times New Roman';
 ColourBar.Label.FontSize=22;
 
-%% Export
-
 drawnow;
-exportgraphics(F,'RunTimeTest2_Vz.png', ...
+exportgraphics(F,fullfile(DataDirectory,'RunTimeTest2_Vz.png'), ...
     'Resolution',200,'BackgroundColor','white');
-exportgraphics(F,'RunTimeTest2_Vz.jpg', ...
-    'Resolution',200,'BackgroundColor','white');
+plotRefinement(DataDirectory,GridSpacing);
 
-%% Local functions
+end
 
 function [Longitude,Latitude,Vz]=ReadVzResult(FileName)
 fid=fopen(FileName,'r','ieee-le');
@@ -234,7 +193,6 @@ Cleaner=onCleanup(@() fclose(fid));
 NumCoordinates=fread(fid,1,'int32');
 assert(~isempty(NumCoordinates) && NumCoordinates>0, ...
     'Invalid coordinate count in %s.',FileName);
-NumCoordinates=double(NumCoordinates);
 
 Longitude=fread(fid,NumCoordinates,'double');
 Latitude=fread(fid,NumCoordinates,'double');
@@ -243,24 +201,85 @@ assert(numel(Longitude)==NumCoordinates && ...
     'Coordinate arrays are incomplete in %s.',FileName);
 
 % Vz follows Longitude, Latitude, Radius, V, Vx and Vy.
-% TLI Work2 writes V=Vx=Vy=NaN and Vz in the same Work1 layout.
 VzOffset=4+6*NumCoordinates*8;
 Status=fseek(fid,VzOffset,'bof');
 assert(Status==0,'Failed to seek to Vz in %s.',FileName);
 Vz=fread(fid,NumCoordinates,'double');
-assert(numel(Vz)==NumCoordinates, ...
-    'The Vz array is incomplete in %s.',FileName);
+assert(numel(Vz)==NumCoordinates && all(isfinite(Vz)), ...
+    'Incomplete or invalid Vz values in %s.',FileName);
 end
 
-function ColourMap=MakeDivergingColourMap(NumberOfColours)
-Position=[-100;-25;0;25;100];
-Red=[0;135;255;240;230];
-Green=[60;190;255;180;0];
-Blue=[115;200;220;195;20];
+function writeGravity(spacing,outFile)
+folder = fullfile(getenv('TLI_REFERENCE_ROOT'),'Works_Zhangetal2026','RunTimeTest2');
+model = load(fullfile(folder,sprintf('ETOPO_%gDegree.dat',spacing)));
+dims = round([360 180]/spacing);
+assert(isequal(size(model),[prod(dims) 3]),'Unexpected ETOPO grid size.');
+a = 6378137;
+b = a-(1/298.257223563)*a;
+e2 = (sqrt(a^2-b^2)/a)^2;
+sinLat = sind(model(:,2));
+cosLat = cosd(model(:,2));
+N = a./sqrt(1-e2.*sinLat.^2);
+fid = fopen(outFile,'w','ieee-le');
+assert(fid>=0,'Cannot open %s.',outFile);
+cleanup = onCleanup(@() fclose(fid));
+west = -180+spacing/2;
+south = -90+spacing/2;
+fwrite(fid,[1e-16 1e-16 west -west south -south spacing spacing],'double');
+fwrite(fid,dims,'int32');
+for height = {model(:,3)*1000,-20000}
+    xy = (N+height{1}).*cosLat;
+    z = (N*(1-e2)+height{1}).*sinLat;
+    [~,~,radius] = cart2sph(xy.*cosd(model(:,1)),xy.*sind(model(:,1)),z);
+    fwrite(fid,radius/1000,'double');
+end
+fwrite(fid,ones(prod(dims),1),'double');
+[lon,lat] = meshgrid(130:0.05:150,10:0.05:40);
+fwrite(fid,numel(lon),'int32');
+fwrite(fid,[lon(:),lat(:),6386.2*ones(numel(lon),1)],'double');
+end
 
-QueryPosition=linspace(min(Position),max(Position),NumberOfColours);
-ColourMap=[ ...
-    interp1(Position,Red,QueryPosition,'linear')', ...
-    interp1(Position,Green,QueryPosition,'linear')', ...
-    interp1(Position,Blue,QueryPosition,'linear')']./255;
+function plotRefinement(data,grid)
+reference=readField(fullfile(data,sprintf('Results20G_%gDegree.dat',grid(end))));
+referenceNorm=vecnorm(reference,2,1);
+assert(all(referenceNorm>0))
+relative=zeros(20,numel(grid)-1);
+for j=1:numel(grid)-1
+    field=readField(fullfile(data,sprintf('Results20G_%gDegree.dat',grid(j))));
+    relative(:,j)=100*(vecnorm(field-reference,2,1)./referenceNorm).';
+end
+labels={'V','V_x','V_y','V_z','V_{xx}','V_{xy}','V_{yy}','V_{zx}','V_{zy}','V_{zz}',...
+    'V_{xxx}','V_{xxy}','V_{xxz}','V_{xyz}','V_{yyx}','V_{yyy}',...
+    'V_{yyz}','V_{zzx}','V_{zzy}','V_{zzz}'};
+fig=figure('Color','white','Position',[50 50 850 690],'Visible','off');
+ax=axes(fig);
+imagesc(ax,relative);
+set(ax,'ColorScale','log','TickDir','out','FontName','Times New Roman','FontSize',13,...
+    'XTick',1:numel(grid)-1,'XTickLabel',compose('%g',grid(1:end-1)),...
+    'YTick',1:20,'YTickLabel',labels,'TickLabelInterpreter','tex','Box','on');
+clim(ax,[0.03,200])
+colormap(ax,parula(256));
+for y=[1.5 4.5 10.5]
+    yline(ax,y,'w','LineWidth',1.25);
+end
+cb=colorbar(ax);
+cb.Ticks=[0.03 0.1 0.3 1 3 10 30 100];
+cb.TickLabels=compose('%g',cb.Ticks);
+cb.Label.String='Relative L_2 difference (%)';
+xlabel(ax,'Source-grid spacing (degrees)')
+title(ax,sprintf('Difference from the %g° result',grid(end)),'FontWeight','normal')
+exportgraphics(fig,fullfile(data,'RunTimeTest2_Refinement.png'),...
+    'Resolution',230,'BackgroundColor','white');
+close(fig);
+end
+
+function field=readField(file)
+    fid=fopen(file,'r','ieee-le');
+    assert(fid>=0,'Cannot open %s',file)
+    cleanup=onCleanup(@()fclose(fid));
+    n=fread(fid,1,'int32');
+    assert(n==241001);
+    assert(fseek(fid,4+3*n*8,'bof')==0);
+    field=fread(fid,[n,20],'double');
+    assert(isequal(size(field),[n,20]) && all(isfinite(field),'all'))
 end

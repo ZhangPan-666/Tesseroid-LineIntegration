@@ -1,10 +1,6 @@
-﻿% Read tesseroid magnetic forward results.
-
-clc;
+﻿clc;
 clear;
 close all;
-
-RE=6371.2;
 
 fid=fopen('TFM.ForPar','rb');
 
@@ -21,11 +17,6 @@ R2=fread(fid,NumDensityModel,'double');
 Mx=fread(fid,NumDensityModel,'double');
 My=fread(fid,NumDensityModel,'double');
 Mz=fread(fid,NumDensityModel,'double');
-
-NumCoordinates=fread(fid,1,'int32');
-Longitude=fread(fid,NumCoordinates,'double');
-Latitude=fread(fid,NumCoordinates,'double');
-Radius=fread(fid,NumCoordinates,'double');
 
 fclose(fid);
 

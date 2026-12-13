@@ -1,28 +1,17 @@
-function build_Tesseroid_LineIntegration_mex(useOpenMP)
-%BUILD_TESSEROID_LINEINTEGRATION_MEX Build with MATLAB's selected compiler.
-%   Requires mex -setup C++. Optional logical argument enables OpenMP.
-%   Default: true on Windows/Linux, false on macOS.
-if nargin < 1, useOpenMP = ~ismac; end
-validateattributes(useOpenMP, {'logical','numeric'}, {'scalar'});
-functionsDirectory = fileparts(mfilename('fullpath'));
-includeDirectory = fullfile(fileparts(functionsDirectory),'C++Codes');
-source = fullfile(functionsDirectory,'tli_lineintegration_mex.cpp');
-args = {'-R2018a','-O',['-I' includeDirectory],'-outdir',functionsDirectory,source};
-if ispc
-    flags = 'COMPFLAGS=$COMPFLAGS /std:c++17 /EHsc';
-    if useOpenMP, flags = [flags ' /openmp']; end
-    args = [{flags},args];
-else
-    flags = 'CXXFLAGS=$CXXFLAGS -std=c++17';
-    if useOpenMP
-        flags = [flags ' -fopenmp'];
-        args = [{'LDFLAGS=$LDFLAGS -fopenmp'},args];
-    end
-    args = [{flags},args];
-end
+function build_Tesseroid_LineIntegration_mex
+%BUILD_TESSEROID_LINEINTEGRATION_MEX Build the current TLI MEX gateway.
+
+functionsDirectory=fileparts(mfilename('fullpath'));
+buildScript=fullfile(functionsDirectory,'build_mex_intel.bat');
 clear tli_lineintegration_mex
-mex(args{:});
+setenv('TLI_MATLAB_ROOT',matlabroot);
+[status,commandOutput]=system(['"' buildScript '"']);
+fprintf('%s',commandOutput);
+if status~=0
+    error('TesseroidLineIntegration:BuildFailed',...
+        'Intel MEX build failed with exit status %d.',status);
+end
 rehash
-fprintf('Built %s (OpenMP requested: %d)\n', ...
-    fullfile(functionsDirectory,['tli_lineintegration_mex.' mexext]),useOpenMP);
+fprintf('MEX build completed: %s\n',...
+    fullfile(functionsDirectory,['tli_lineintegration_mex.' mexext]));
 end

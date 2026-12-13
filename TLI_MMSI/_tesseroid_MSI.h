@@ -15,7 +15,7 @@
 #include <vector>
 
 #ifdef TLI_ENABLE_MPI
-#include <mpi.h>
+#include "_mpi_progress.h"
 #endif
 
 #if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
@@ -994,12 +994,17 @@ inline Values constant_tesseroid_estimate(
         std::max(absolute_tolerance, 0.0), tolerance_floor);
     options.integration.rtol = std::max(
         std::max(relative_tolerance, 0.0), tolerance_floor);
-    for (std::size_t k = 0; k < values.size(); ++k) {
-        if ((requested_component_mask & (1u << k)) == 0)
-            continue;
-        values[k] = estimate(static_cast<Component>(k), prism,
-                             Point{point.lat, 0.0, point.r}, options);
+    const Point local{point.lat, 0.0, point.r};
+    if (detail::polar_cartesian_applicable(prism, local)) {
+        detail::validate_geometry(prism, local);
+        const auto polar = detail::polar_cartesian_estimate_all(prism, local, options, requested_component_mask);
+        for (std::size_t k = 0; k < values.size(); ++k)
+            values[k] = polar[k].value;
+        return values;
     }
+    for (std::size_t k = 0; k < values.size(); ++k)
+        if (requested_component_mask & (1u << k))
+            values[k] = estimate(static_cast<Component>(k), prism, local, options);
     return values;
 }
 
@@ -1570,9 +1575,14 @@ inline Values point_estimate(
     return result;
 }
 
-inline constexpr std::array<std::size_t, 20> canonical_order{{
-    0, 1, 2, 3, 4, 5, 7, 6, 8, 9,
-    10, 11, 12, 14, 13, 16, 17, 15, 18, 19}};
+}
+}
+
+#include "_mmsi_batch.h"
+
+namespace Tesseroid {
+namespace tli_mmsi_detail {
+constexpr auto& canonical_order = mmsi::order;
 
 inline void store(const Values& x, double* V, double* Vx, double* Vy,
                   double* Vz, double* Vxx, double* Vxy, double* Vyy,
@@ -1595,7 +1605,7 @@ inline std::size_t single_component_context(std::uint32_t mask) {
     std::size_t bit = 0;
     while ((mask & (1U << bit)) == 0)
         ++bit;
-    return canonical_order[bit];
+    return bit;
 }
 
 inline std::uint32_t canonical_component_mask(std::uint32_t public_mask) {
@@ -1622,14 +1632,67 @@ inline void Tesseroid_GravityPointEstimate(
         throw std::invalid_argument("TLI-MMSI source arrays must be non-empty and equally sized");
     const auto grid =
         tli_mmsi_detail::make_grid(Lons, Lone, Lats, Late, dLon, dLat, R2.size());
-    const tli_mmsi_detail::Values values =
-        tli_mmsi_detail::point_estimate(
-            grid, R2, R1, rho, fai, lamda, r, AbsTol, RelTol,
-            tli_mmsi_detail::single_component_context(componentMask),
-            tli_mmsi_detail::canonical_component_mask(componentMask));
+    const auto mask = tli_mmsi_detail::canonical_component_mask(componentMask);
+    const auto values = tli_mmsi_detail::point_estimate(
+        grid, R2, R1, rho, fai, lamda, r, AbsTol, RelTol,
+        tli_mmsi_detail::single_component_context(mask), mask);
     tli_mmsi_detail::store(values, V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx,
                            Vzy, Vzz, Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy,
                            Vyyz, Vzzx, Vzzy, Vzzz, componentMask);
+}
+
+namespace tli_mmsi_detail {
+inline void magnetic_point(
+    const Grid& grid, const std::vector<double>& R2, const std::vector<double>& R1,
+    const std::vector<double>& Mx, const std::vector<double>& My, const std::vector<double>& Mz,
+    double fai, double lamda, double r, double AbsTol, double RelTol,
+    const std::array<double*, 10>& out, mmsi::Columns columns) {
+    if (Mx.size() != My.size() || Mx.size() != Mz.size() ||
+        Mx.size() != R1.size() || Mx.size() != R2.size())
+        throw std::invalid_argument("TLI-MMSI magnetization arrays must have matching sizes");
+
+    std::array<std::vector<double>, 3> source;
+    for (auto& v : source)
+        v.resize(R2.size());
+    const double co = std::cos(fai * degree);
+    const double so = std::sin(fai * degree);
+    for (std::size_t i = 0; i < grid.nlon; ++i) {
+        const double source_lon = grid.lon_first_deg + i * grid.dlon_deg;
+        const double beta = (source_lon - lamda) * degree;
+        const double cb = std::cos(beta), sb = std::sin(beta);
+        for (std::size_t j = 0; j < grid.nlat; ++j) {
+            const std::size_t p = i * grid.nlat + j;
+            const double source_lat = (grid.lat_first_deg + j * grid.dlat_deg) * degree;
+            const double cs = std::cos(source_lat), ss = std::sin(source_lat);
+            source[0][p] = (cb * so * ss + co * cs) * Mx[p] +
+                          sb * so * My[p] -
+                          (cb * so * cs - co * ss) * Mz[p];
+            source[1][p] = -sb * ss * Mx[p] + cb * My[p] + sb * cs * Mz[p];
+            source[2][p] = -(cb * co * ss - so * cs) * Mx[p] -
+                          sb * co * My[p] +
+                          (cb * co * cs + so * ss) * Mz[p];
+        }
+    }
+
+    for (int axis = 0; axis < 3; ++axis) {
+        std::uint32_t mask = 0;
+        for (int k = columns.begin; k < columns.end; ++k)
+            if (out[k])
+                mask |= 1u << mmsi::tensor[k][axis];
+        if (!mask)
+            return;
+        const auto row = (1u << mmsi::tensor[1][axis]) | (1u << mmsi::tensor[2][axis]) |
+                         (1u << mmsi::tensor[3][axis]);
+        const auto target = mask == row ? detail::jet_hessian_row + axis : single_component_context(mask);
+        const Values field = point_estimate(grid, R2, R1, source[axis], fai, lamda, r, AbsTol, RelTol, target, mask);
+        for (int k = columns.begin; k < columns.end; ++k)
+            if (out[k]) {
+                double v = field[mmsi::tensor[k][axis]];
+                *out[k] = axis ? *out[k] + v : v;
+            }
+    }
+}
+
 }
 
 inline void Tesseroid_MagneticPointEstimate(
@@ -1640,333 +1703,290 @@ inline void Tesseroid_MagneticPointEstimate(
     double lamda, double r, double AbsTol, double RelTol, double* V,
     double* Vx, double* Vy, double* Vz, double* Vxx, double* Vxy,
     double* Vyy, double* Vzx, double* Vzy, double* Vzz) {
-    if (Mx.size() != My.size() || Mx.size() != Mz.size() ||
-        Mx.size() != R1.size() || Mx.size() != R2.size())
-        throw std::invalid_argument("TLI-MMSI magnetization arrays must have matching sizes");
+    const auto grid = tli_mmsi_detail::make_grid(Lons, Lone, Lats, Late, dLon, dLat, R2.size());
+    tli_mmsi_detail::magnetic_point(grid, R2, R1, Mx, My, Mz, fai, lamda, r, AbsTol, RelTol,
+        {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz}}, {0, 10});
+}
 
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    std::vector<double> mx_local(Mx.size()), my_local(My.size()),
-        mz_local(Mz.size());
-    const double co = std::cos(fai * tli_mmsi_detail::degree);
-    const double so = std::sin(fai * tli_mmsi_detail::degree);
-    for (std::size_t i = 0; i < nlon; ++i) {
-        const double source_lon = Lons + static_cast<double>(i) * dLon;
-        const double beta = (source_lon - lamda) * tli_mmsi_detail::degree;
-        const double cb = std::cos(beta), sb = std::sin(beta);
-        for (std::size_t j = 0; j < nlat; ++j) {
-            const std::size_t p = i * nlat + j;
-            const double source_lat =
-                (Lats + static_cast<double>(j) * dLat) *
-                tli_mmsi_detail::degree;
-            const double cs = std::cos(source_lat), ss = std::sin(source_lat);
-            mx_local[p] = (cb * so * ss + co * cs) * Mx[p] +
-                          sb * so * My[p] -
-                          (cb * so * cs - co * ss) * Mz[p];
-            my_local[p] = -sb * ss * Mx[p] + cb * My[p] + sb * cs * Mz[p];
-            mz_local[p] = -(cb * co * ss - so * cs) * Mx[p] -
-                          sb * co * My[p] +
-                          (cb * co * cs + so * ss) * Mz[p];
+namespace tli_mmsi_detail {
+enum class Execution { Serial, Threaded, Distributed };
+
+template <bool M> struct Shell {
+    double header[8];
+    int nx, ny, count;
+    std::array<std::vector<double>, 8> data;
+    using Output = std::array<double*, M ? 10 : 20>;
+
+    void solve(Output out, Execution mode, bool subset = false, int axis = 0) {
+#if !defined(TLI_ENABLE_MPI) && !defined(_OPENMP)
+        (void)mode;
+#endif
+        if (axis && (!M || !subset || axis < 1 || axis > 3))
+            throw std::invalid_argument("Invalid magnetic field component");
+        const auto columns = mmsi::columns(M, subset ? (M ? axis : 3) : -1);
+        const int begin = columns.begin, end = columns.end;
+        int rank = 0, ranks = 1;
+#ifdef TLI_ENABLE_MPI
+        const bool mpi_job = mode == Execution::Distributed;
+        if (mpi_job) {
+            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+            MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+            mpi::stage(rank, "broadcasting model and observations");
+            for (int j = 0; j < 8; j++) {
+                if (!M && (j == 3 || j == 4))
+                    continue;
+                int n = j < 5 ? nx * ny : count;
+                if (rank)
+                    data[j].resize(n);
+                mpi::broadcast(data[j].data(), n, MPI_DOUBLE, "model and observations broadcast");
+            }
+        }
+#endif
+        const auto& lon = data[5];
+        const auto& lat = data[6];
+        const auto& radius = data[7];
+        const std::array<const double*, 5> src{
+            {data[0].data(), data[1].data(), data[2].data(), data[3].data(), data[4].data()}};
+        mmsi::Layout layout;
+        const bool batch = layout.prepare<M>(header, nx, ny, src, count, lat.data(), lon.data(), radius.data());
+#ifdef TLI_MMSI_REQUIRED
+        if (!batch)
+            throw std::invalid_argument("Experiment requires a supported continuous MMSI model and observation grid");
+#endif
+        const int tasks = batch ? int(layout.tiles.size()) : count;
+        auto offset = [&](int i) { return batch ? layout.offset(i) : i; };
+        auto boundary = [&](int i) { return i * (tasks / ranks) + std::min(i, tasks % ranks); };
+        const int first = boundary(rank), last = boundary(rank + 1);
+        const int base = offset(first), n = offset(last) - base;
+        std::array<std::vector<double>, M ? 10 : 20> local;
+        for (int k = begin; k < end; k++)
+            local[k].resize(n);
+#ifdef TLI_ENABLE_MPI
+        if (mpi_job && rank == 0) {
+            std::printf("[MMSI] computing %d of %zu components\n", end - begin, out.size());
+            if (batch) {
+#ifdef TLI_MMSI_SIMD
+                const char* kernel = "AVX2/FMA";
+#else
+                const char* kernel = "scalar";
+#endif
+                std::printf("[MMSI] continuous model | %s | %.8g deg | %s | %d tiles | %zu groups\n",
+                            layout.shell_lat.empty() ? "weighted TLI" : "uniform shell TLI", header[6], kernel,
+                            tasks, layout.groups.size());
+                if (layout.shell_lat.empty())
+                    std::printf("[MMSI] level %d\n", mmsi::digits);
+            } else
+                std::printf("[MMSI] general three-region integration | abs %.6e rel %.6e\n", header[0], header[1]);
+        }
+        RankZeroProgress progress(mpi_job ? rank : -1, n);
+#endif
+        auto emit = [&](int j, const Values& v) {
+            for (int k = begin; k < end; k++)
+                local[k][j - base] = v[k];
+#ifdef TLI_ENABLE_MPI
+            progress.update(j - base + 1);
+#endif
+        };
+        if (batch) {
+            if (first < last) {
+                const mmsi::Model<M> model(src, nx, ny, header[6], radius[0]);
+                auto evaluate = mmsi::solve_group<M, -1, decltype(emit)>;
+                if (subset) {
+                    if constexpr (M) {
+                        constexpr decltype(evaluate) magnetic[] = {
+                            mmsi::solve_group<M, 0, decltype(emit)>, mmsi::solve_group<M, 1, decltype(emit)>,
+                            mmsi::solve_group<M, 2, decltype(emit)>, mmsi::solve_group<M, 3, decltype(emit)>};
+                        evaluate = magnetic[axis];
+                    } else
+                        evaluate = mmsi::solve_group<M, 3, decltype(emit)>;
+                }
+                const int from = layout.tiles[first].group, to = layout.tiles[last - 1].group;
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
+#pragma omp parallel for schedule(dynamic) if (mode == Execution::Threaded && from < to)
+#endif
+                for (int g = from; g <= to; g++)
+                    evaluate(model, layout, layout.groups[g], first, last, lat.data(), lon.data(), emit);
+            }
+        } else {
+            const auto grid =
+                make_grid(header[2], header[3], header[4], header[5], header[6], header[7], data[0].size());
+#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
+#pragma omp parallel for schedule(dynamic) if (mode == Execution::Threaded && count > 1)
+#endif
+            for (int j = first; j < last; j++) {
+                Values v{};
+                if (M) {
+                    magnetic_point(grid, data[0], data[1], data[2], data[3], data[4], lat[j], lon[j], radius[j],
+                                   header[0], header[1], {{&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
+                                                          &v[7], &v[8], &v[9]}}, columns);
+                } else {
+                    const Values x = point_estimate(grid, data[0], data[1], data[2], lat[j], lon[j], radius[j],
+                                                    header[0], header[1], subset ? 3 : 20, subset ? MSI_Vz : MSI_All);
+                    for (int k = begin; k < end; k++)
+                        v[k] = x[canonical_order[k]];
+                }
+                emit(j, v);
+            }
+        }
+#ifdef TLI_ENABLE_MPI
+        std::vector<int> counts, displacements;
+        if (mpi_job) {
+            counts.resize(ranks);
+            displacements.resize(ranks);
+            for (int p = 0; p < ranks; p++) {
+                displacements[p] = offset(boundary(p));
+                counts[p] = offset(boundary(p + 1)) - displacements[p];
+            }
+            mpi::stage(rank, M ? "gathering magnetization results" : "gathering gravity results");
+        }
+#endif
+        for (int k = begin; k < end; k++) {
+            double* target = out[k];
+            std::vector<double> sorted;
+            if (batch && rank == 0) {
+                sorted.resize(count);
+                target = sorted.data();
+            }
+#ifdef TLI_ENABLE_MPI
+            if (mpi_job)
+                mpi::gather(local[k].data(), n, MPI_DOUBLE, target, counts.data(), displacements.data(),
+                            M ? "magnetic result gather" : "gravity result gather", k - begin + 1, end - begin);
+            else
+#endif
+                std::copy(local[k].begin(), local[k].end(), target);
+            if (batch && rank == 0)
+                for (int j = 0; j < count; j++)
+                    out[k][layout.index[j]] = sorted[j];
         }
     }
 
-    std::array<double, 20> gx{}, gy{}, gz{};
-    auto gravity = [&](const std::vector<double>& source,
-                       std::array<double, 20>& out,
-                       std::uint32_t component_mask) {
-        Tesseroid_GravityPointEstimate(
-            Lons, Lone, Lats, Late, dLon, dLat, R2, R1, source, fai, lamda,
-            r, AbsTol, RelTol, &out[0], &out[1], &out[2], &out[3], &out[4],
-            &out[5], &out[7], &out[6], &out[8], &out[9], &out[10], &out[11],
-            &out[12], &out[14], &out[13], &out[16], &out[17], &out[15],
-            &out[18], &out[19], component_mask);
-    };
-    constexpr std::uint32_t mx_mask =
-        MSI_Vx | MSI_Vxx | MSI_Vxy | MSI_Vzx |
-        MSI_Vxxx | MSI_Vxxy | MSI_Vyyx | MSI_Vxxz |
-        MSI_Vxyz | MSI_Vzzx;
-    constexpr std::uint32_t my_mask =
-        MSI_Vy | MSI_Vxy | MSI_Vyy | MSI_Vzy |
-        MSI_Vxxy | MSI_Vyyx | MSI_Vyyy | MSI_Vxyz |
-        MSI_Vyyz | MSI_Vzzy;
-    constexpr std::uint32_t mz_mask =
-        MSI_Vz | MSI_Vzx | MSI_Vzy | MSI_Vzz |
-        MSI_Vxxz | MSI_Vxyz | MSI_Vyyz | MSI_Vzzx |
-        MSI_Vzzy | MSI_Vzzz;
-    gravity(mx_local, gx, mx_mask);
-    gravity(my_local, gy, my_mask);
-    gravity(mz_local, gz, mz_mask);
-
-    *V = gx[1] + gy[2] + gz[3];
-    *Vx = gx[4] + gy[5] + gz[6];
-    *Vy = gx[5] + gy[7] + gz[8];
-    *Vz = gx[6] + gy[8] + gz[9];
-    *Vxx = gx[10] + gy[11] + gz[12];
-    *Vxy = gx[11] + gy[13] + gz[14];
-    *Vyy = gx[13] + gy[16] + gz[17];
-    *Vzx = gx[12] + gy[14] + gz[15];
-    *Vzy = gx[14] + gy[17] + gz[18];
-    *Vzz = gx[15] + gy[18] + gz[19];
-}
-
-inline void MassShellIntegration(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* rhoIn,
-    const int NumPoint, const double* Latitude, const double* Longitude,
-    const double* Radius, const double AbsTol, const double RelTol, double* V,
-    double* Vx, double* Vy, double* Vz, double* Vxx, double* Vxy,
-    double* Vyy, double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
-    double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx, double* Vyyy,
-    double* Vyyz, double* Vzzx, double* Vzzy, double* Vzzz) {
-    if (NumPoint <= 0)
-        return;
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    const std::vector<double> r2(R2In, R2In + count);
-    const std::vector<double> r1(R1In, R1In + count);
-    const std::vector<double> rho(rhoIn, rhoIn + count);
-    const auto grid = tli_mmsi_detail::make_grid(
-        Lons, Lone, Lats, Late, dLon, dLat, count);
-    for (int i = 0; i < NumPoint; ++i) {
-        const auto values = tli_mmsi_detail::point_estimate(
-            grid, r2, r1, rho, Latitude[i], Longitude[i], Radius[i], AbsTol,
-            RelTol);
-        tli_mmsi_detail::store(
-            values, &V[i], &Vx[i], &Vy[i], &Vz[i], &Vxx[i], &Vxy[i],
-            &Vyy[i], &Vzx[i], &Vzy[i], &Vzz[i], &Vxxx[i], &Vxxy[i],
-            &Vxxz[i], &Vxyz[i], &Vyyx[i], &Vyyy[i], &Vyyz[i], &Vzzx[i],
-            &Vzzy[i], &Vzzz[i], MSI_All);
-    }
-}
-
-inline void MassShellIntegrationOpenMP(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* rhoIn,
-    const int NumPoint, const double* Latitude, const double* Longitude,
-    const double* Radius, const double AbsTol, const double RelTol, double* V,
-    double* Vx, double* Vy, double* Vz, double* Vxx, double* Vxy,
-    double* Vyy, double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
-    double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx, double* Vyyy,
-    double* Vyyz, double* Vzzx, double* Vzzy, double* Vzzz) {
-    if (NumPoint <= 0)
-        return;
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    const std::vector<double> r2(R2In, R2In + count);
-    const std::vector<double> r1(R1In, R1In + count);
-    const std::vector<double> rho(rhoIn, rhoIn + count);
-    const auto grid = tli_mmsi_detail::make_grid(
-        Lons, Lone, Lats, Late, dLon, dLat, count);
-#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
-#pragma omp parallel for schedule(dynamic) if(NumPoint > 1)
+    void from_arrays(const std::array<const double*, 8>& src, Output out, Execution mode) {
+        if (count <= 0)
+            return;
+        if (!(header[6] > 0 && header[7] > 0))
+            throw std::invalid_argument("Invalid MMSI spacing");
+        long long a = std::llround((header[3] - header[2]) / header[6]) + 1;
+        long long b = std::llround((header[5] - header[4]) / header[7]) + 1;
+        if (a <= 0 || b <= 0 || a > std::numeric_limits<int>::max() / b)
+            throw std::invalid_argument("Invalid MMSI grid");
+        nx = int(a);
+        ny = int(b);
+        int rank = 0;
+#ifdef TLI_ENABLE_MPI
+        if (mode == Execution::Distributed)
+            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 #endif
-    for (int i = 0; i < NumPoint; ++i) {
-        const auto values = tli_mmsi_detail::point_estimate(
-            grid, r2, r1, rho, Latitude[i], Longitude[i], Radius[i], AbsTol,
-            RelTol);
-        tli_mmsi_detail::store(
-            values, &V[i], &Vx[i], &Vy[i], &Vz[i], &Vxx[i], &Vxy[i],
-            &Vyy[i], &Vzx[i], &Vzy[i], &Vzz[i], &Vxxx[i], &Vxxy[i],
-            &Vxxz[i], &Vxyz[i], &Vyyx[i], &Vyyy[i], &Vyyz[i], &Vzzx[i],
-            &Vzzy[i], &Vzzz[i], MSI_All);
-    }
-}
-
-inline void MagnetizationShellIntegration(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* MxIn,
-    const double* MyIn, const double* MzIn, const int NumPoint,
-    const double* Latitude, const double* Longitude, const double* Radius,
-    const double AbsTol, const double RelTol, double* V, double* Vx,
-    double* Vy, double* Vz, double* Vxx, double* Vxy, double* Vyy,
-    double* Vzx, double* Vzy, double* Vzz) {
-    if (NumPoint <= 0)
-        return;
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    const std::vector<double> r2(R2In, R2In + count);
-    const std::vector<double> r1(R1In, R1In + count);
-    const std::vector<double> mx(MxIn, MxIn + count);
-    const std::vector<double> my(MyIn, MyIn + count);
-    const std::vector<double> mz(MzIn, MzIn + count);
-    for (int i = 0; i < NumPoint; ++i)
-        Tesseroid_MagneticPointEstimate(
-            Lons, Lone, Lats, Late, dLon, dLat, r2, r1, mx, my, mz,
-            Latitude[i], Longitude[i], Radius[i], AbsTol, RelTol, &V[i],
-            &Vx[i], &Vy[i], &Vz[i], &Vxx[i], &Vxy[i], &Vyy[i], &Vzx[i],
-            &Vzy[i], &Vzz[i]);
-}
-
-inline void MagnetizationShellIntegrationOpenMP(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* MxIn,
-    const double* MyIn, const double* MzIn, const int NumPoint,
-    const double* Latitude, const double* Longitude, const double* Radius,
-    const double AbsTol, const double RelTol, double* V, double* Vx,
-    double* Vy, double* Vz, double* Vxx, double* Vxy, double* Vyy,
-    double* Vzx, double* Vzy, double* Vzz) {
-    if (NumPoint <= 0)
-        return;
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    const std::vector<double> r2(R2In, R2In + count);
-    const std::vector<double> r1(R1In, R1In + count);
-    const std::vector<double> mx(MxIn, MxIn + count);
-    const std::vector<double> my(MyIn, MyIn + count);
-    const std::vector<double> mz(MzIn, MzIn + count);
-#if defined(_OPENMP) && !defined(TLI_ENABLE_MPI)
-#pragma omp parallel for schedule(dynamic)
+        if (!rank)
+            for (int i = 0; i < 8; i++) {
+                if (!M && (i == 3 || i == 4))
+                    continue;
+                data[i].assign(src[i], src[i] + (i < 5 ? nx * ny : count));
+            }
+        unsigned mask = 0;
+        if (!rank)
+            for (std::size_t i = 0; i < out.size(); ++i)
+                if (out[i])
+                    mask |= 1u << i;
+#ifdef TLI_ENABLE_MPI
+        if (mode == Execution::Distributed)
+            mpi::broadcast(&mask, 1, MPI_UNSIGNED, "requested outputs");
 #endif
-    for (int i = 0; i < NumPoint; ++i)
-        Tesseroid_MagneticPointEstimate(
-            Lons, Lone, Lats, Late, dLon, dLat, r2, r1, mx, my, mz,
-            Latitude[i], Longitude[i], Radius[i], AbsTol, RelTol, &V[i],
-            &Vx[i], &Vy[i], &Vz[i], &Vxx[i], &Vxy[i], &Vyy[i], &Vzx[i],
-            &Vzy[i], &Vzz[i]);
+        if (mask == (1u << out.size()) - 1)
+            solve(out, mode);
+        else if (mask == MSI_Vz || (M && (mask == MSI_Vx || mask == MSI_Vy)))
+            solve(out, mode, true, M ? int(single_component_context(mask)) : 0);
+        else if (M && mask == (MSI_Vx | MSI_Vy | MSI_Vz))
+            solve(out, mode, true);
+        else
+            throw std::invalid_argument("Expected the full field, gravity Vz, or magnetic vector or axis");
+    }
+};
+}
+
+inline void MassShellIntegration(const double Lons, const double Lone, const double Lats, const double Late,
+                                 const double dLon, const double dLat, const double* R2In, const double* R1In,
+                                 const double* rhoIn, const int NumPoint, const double* Latitude,
+                                 const double* Longitude, const double* Radius, const double AbsTol,
+                                 const double RelTol, double* V, double* Vx, double* Vy, double* Vz, double* Vxx,
+                                 double* Vxy, double* Vyy, double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
+                                 double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx, double* Vyyy, double* Vyyz,
+                                 double* Vzzx, double* Vzzy, double* Vzzz) {
+    tli_mmsi_detail::Shell<false> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays(
+        {{R2In, R1In, rhoIn, nullptr, nullptr, Longitude, Latitude, Radius}},
+        {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz, Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy, Vyyz, Vzzx, Vzzy, Vzzz}},
+        tli_mmsi_detail::Execution::Serial);
+}
+
+inline void MagnetizationShellIntegration(const double Lons, const double Lone, const double Lats, const double Late,
+                                          const double dLon, const double dLat, const double* R2In,
+                                          const double* R1In, const double* MxIn, const double* MyIn,
+                                          const double* MzIn, const int NumPoint, const double* Latitude,
+                                          const double* Longitude, const double* Radius, const double AbsTol,
+                                          const double RelTol, double* V, double* Vx, double* Vy, double* Vz,
+                                          double* Vxx, double* Vxy, double* Vyy, double* Vzx, double* Vzy,
+                                          double* Vzz) {
+    tli_mmsi_detail::Shell<true> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays({{R2In, R1In, MxIn, MyIn, MzIn, Longitude, Latitude, Radius}},
+                      {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz}}, tli_mmsi_detail::Execution::Serial);
+}
+
+inline void MassShellIntegrationOpenMP(const double Lons, const double Lone, const double Lats, const double Late,
+                                       const double dLon, const double dLat, const double* R2In, const double* R1In,
+                                       const double* rhoIn, const int NumPoint, const double* Latitude,
+                                       const double* Longitude, const double* Radius, const double AbsTol,
+                                       const double RelTol, double* V, double* Vx, double* Vy, double* Vz,
+                                       double* Vxx, double* Vxy, double* Vyy, double* Vzx, double* Vzy, double* Vzz,
+                                       double* Vxxx, double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx,
+                                       double* Vyyy, double* Vyyz, double* Vzzx, double* Vzzy, double* Vzzz) {
+    tli_mmsi_detail::Shell<false> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays(
+        {{R2In, R1In, rhoIn, nullptr, nullptr, Longitude, Latitude, Radius}},
+        {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz, Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy, Vyyz, Vzzx, Vzzy, Vzzz}},
+        tli_mmsi_detail::Execution::Threaded);
+}
+
+inline void MagnetizationShellIntegrationOpenMP(const double Lons, const double Lone, const double Lats,
+                                                const double Late, const double dLon, const double dLat,
+                                                const double* R2In, const double* R1In, const double* MxIn,
+                                                const double* MyIn, const double* MzIn, const int NumPoint,
+                                                const double* Latitude, const double* Longitude, const double* Radius,
+                                                const double AbsTol, const double RelTol, double* V, double* Vx,
+                                                double* Vy, double* Vz, double* Vxx, double* Vxy, double* Vyy,
+                                                double* Vzx, double* Vzy, double* Vzz) {
+    tli_mmsi_detail::Shell<true> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays({{R2In, R1In, MxIn, MyIn, MzIn, Longitude, Latitude, Radius}},
+                      {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz}}, tli_mmsi_detail::Execution::Threaded);
 }
 
 #ifdef TLI_ENABLE_MPI
-inline void MassShellIntegrationMPI(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* rhoIn,
-    const int NumPoint, const double* Latitude, const double* Longitude,
-    const double* Radius, const double AbsTol, const double RelTol, double* V,
-    double* Vx, double* Vy, double* Vz, double* Vxx, double* Vxy,
-    double* Vyy, double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
-    double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx, double* Vyyy,
-    double* Vyyz, double* Vzzx, double* Vzzy, double* Vzzz) {
-    int rank = 0, processes = 1;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &processes);
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    std::vector<double> r2(count), r1(count), rho(count);
-    std::vector<double> latitude(NumPoint), longitude(NumPoint), radius(NumPoint);
-    if (rank == 0) {
-        std::copy(R2In, R2In + count, r2.begin());
-        std::copy(R1In, R1In + count, r1.begin());
-        std::copy(rhoIn, rhoIn + count, rho.begin());
-        std::copy(Latitude, Latitude + NumPoint, latitude.begin());
-        std::copy(Longitude, Longitude + NumPoint, longitude.begin());
-        std::copy(Radius, Radius + NumPoint, radius.begin());
-    }
-    MPI_Bcast(r2.data(), static_cast<int>(count), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(r1.data(), static_cast<int>(count), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(rho.data(), static_cast<int>(count), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(latitude.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(longitude.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(radius.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-
-    std::vector<int> counts(processes), offsets(processes);
-    for (int p = 0; p < processes; ++p) {
-        counts[p] = NumPoint / processes + (p < NumPoint % processes ? 1 : 0);
-        offsets[p] = p == 0 ? 0 : offsets[p - 1] + counts[p - 1];
-    }
-    const int local_count = counts[rank], offset = offsets[rank];
-    std::array<std::vector<double>, 20> local;
-    for (auto& values : local)
-        values.resize(local_count);
-    for (int i = 0; i < local_count; ++i) {
-        const int p = offset + i;
-        Tesseroid_GravityPointEstimate(
-            Lons, Lone, Lats, Late, dLon, dLat, r2, r1, rho, latitude[p],
-            longitude[p], radius[p], AbsTol, RelTol, &local[0][i],
-            &local[1][i], &local[2][i], &local[3][i], &local[4][i],
-            &local[5][i], &local[7][i], &local[6][i], &local[8][i],
-            &local[9][i], &local[10][i], &local[11][i], &local[12][i],
-            &local[14][i], &local[13][i], &local[16][i], &local[17][i],
-            &local[15][i], &local[18][i], &local[19][i]);
-    }
-    const std::array<double*, 20> output{
-        V, Vx, Vy, Vz, Vxx, Vxy, Vzx, Vyy, Vzy, Vzz,
-        Vxxx, Vxxy, Vxxz, Vyyx, Vxyz, Vzzx, Vyyy, Vyyz, Vzzy, Vzzz};
-    for (std::size_t k = 0; k < output.size(); ++k)
-        MPI_Gatherv(local[k].data(), local_count, MPI_DOUBLE, output[k],
-                    counts.data(), offsets.data(), MPI_DOUBLE, 0,
-                    MPI_COMM_WORLD);
+inline void MassShellIntegrationMPI(const double Lons, const double Lone, const double Lats, const double Late,
+                                    const double dLon, const double dLat, const double* R2In, const double* R1In,
+                                    const double* rhoIn, const int NumPoint, const double* Latitude,
+                                    const double* Longitude, const double* Radius, const double AbsTol,
+                                    const double RelTol, double* V, double* Vx, double* Vy, double* Vz, double* Vxx,
+                                    double* Vxy, double* Vyy, double* Vzx, double* Vzy, double* Vzz, double* Vxxx,
+                                    double* Vxxy, double* Vxxz, double* Vxyz, double* Vyyx, double* Vyyy,
+                                    double* Vyyz, double* Vzzx, double* Vzzy, double* Vzzz) {
+    tli_mmsi_detail::Shell<false> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays(
+        {{R2In, R1In, rhoIn, nullptr, nullptr, Longitude, Latitude, Radius}},
+        {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz, Vxxx, Vxxy, Vxxz, Vxyz, Vyyx, Vyyy, Vyyz, Vzzx, Vzzy, Vzzz}},
+        tli_mmsi_detail::Execution::Distributed);
 }
 
-inline void MagnetizationShellIntegrationMPI(
-    const double Lons, const double Lone, const double Lats,
-    const double Late, const double dLon, const double dLat,
-    const double* R2In, const double* R1In, const double* MxIn,
-    const double* MyIn, const double* MzIn, const int NumPoint,
-    const double* Latitude, const double* Longitude, const double* Radius,
-    const double AbsTol, const double RelTol, double* V, double* Vx,
-    double* Vy, double* Vz, double* Vxx, double* Vxy, double* Vyy,
-    double* Vzx, double* Vzy, double* Vzz) {
-    int rank = 0, processes = 1;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &processes);
-    const std::size_t nlat =
-        static_cast<std::size_t>(std::llround((Late - Lats) / dLat)) + 1;
-    const std::size_t nlon =
-        static_cast<std::size_t>(std::llround((Lone - Lons) / dLon)) + 1;
-    const std::size_t count = nlon * nlat;
-    std::vector<double> r2(count), r1(count), mx(count), my(count), mz(count);
-    std::vector<double> latitude(NumPoint), longitude(NumPoint), radius(NumPoint);
-    if (rank == 0) {
-        std::copy(R2In, R2In + count, r2.begin());
-        std::copy(R1In, R1In + count, r1.begin());
-        std::copy(MxIn, MxIn + count, mx.begin());
-        std::copy(MyIn, MyIn + count, my.begin());
-        std::copy(MzIn, MzIn + count, mz.begin());
-        std::copy(Latitude, Latitude + NumPoint, latitude.begin());
-        std::copy(Longitude, Longitude + NumPoint, longitude.begin());
-        std::copy(Radius, Radius + NumPoint, radius.begin());
-    }
-    for (double* data : {r2.data(), r1.data(), mx.data(), my.data(), mz.data()})
-        MPI_Bcast(data, static_cast<int>(count), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(latitude.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(longitude.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(radius.data(), NumPoint, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    std::vector<int> counts(processes), offsets(processes);
-    for (int p = 0; p < processes; ++p) {
-        counts[p] = NumPoint / processes + (p < NumPoint % processes ? 1 : 0);
-        offsets[p] = p == 0 ? 0 : offsets[p - 1] + counts[p - 1];
-    }
-    const int local_count = counts[rank], offset = offsets[rank];
-    std::array<std::vector<double>, 10> local;
-    for (auto& values : local)
-        values.resize(local_count);
-    for (int i = 0; i < local_count; ++i) {
-        const int p = offset + i;
-        Tesseroid_MagneticPointEstimate(
-            Lons, Lone, Lats, Late, dLon, dLat, r2, r1, mx, my, mz,
-            latitude[p], longitude[p], radius[p], AbsTol, RelTol,
-            &local[0][i], &local[1][i], &local[2][i], &local[3][i],
-            &local[4][i], &local[5][i], &local[6][i], &local[7][i],
-            &local[8][i], &local[9][i]);
-    }
-    const std::array<double*, 10> output{
-        V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz};
-    for (std::size_t k = 0; k < output.size(); ++k)
-        MPI_Gatherv(local[k].data(), local_count, MPI_DOUBLE, output[k],
-                    counts.data(), offsets.data(), MPI_DOUBLE, 0,
-                    MPI_COMM_WORLD);
+inline void MagnetizationShellIntegrationMPI(const double Lons, const double Lone, const double Lats,
+                                             const double Late, const double dLon, const double dLat,
+                                             const double* R2In, const double* R1In, const double* MxIn,
+                                             const double* MyIn, const double* MzIn, const int NumPoint,
+                                             const double* Latitude, const double* Longitude, const double* Radius,
+                                             const double AbsTol, const double RelTol, double* V, double* Vx,
+                                             double* Vy, double* Vz, double* Vxx, double* Vxy, double* Vyy,
+                                             double* Vzx, double* Vzy, double* Vzz) {
+    tli_mmsi_detail::Shell<true> shell{{AbsTol, RelTol, Lons, Lone, Lats, Late, dLon, dLat}, 0, 0, NumPoint, {}};
+    shell.from_arrays({{R2In, R1In, MxIn, MyIn, MzIn, Longitude, Latitude, Radius}},
+                      {{V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz}}, tli_mmsi_detail::Execution::Distributed);
 }
+
 #endif
-
 }

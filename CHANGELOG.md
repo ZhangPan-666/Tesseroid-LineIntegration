@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-13
+
+- Implement continuous TLI-MMSI with weighted near-field lines, radial moments and shared local harmonic expansions. Separate the gravity radial and magnetic vector or axis evaluations.
+- Synchronize C++ and MATLAB drivers, validation sources and four standalone Linux MPI programs. Read progress independently of solver communication.
+- Update the two supplementary PDFs, statistics and SHA-256 manifests for Tests 1–14. The source on main supersedes the bundled 2026-10-18 archive.
+
 ## 0.1.0-rc.1 — publication candidate, 2026-10-18
 
 - Package ordinary homogeneous-tesseroid TLI and hybrid gridded-shell TLI-MMSI from the supplied research snapshot.

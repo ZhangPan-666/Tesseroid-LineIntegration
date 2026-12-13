@@ -20,10 +20,14 @@ for name in manifests:
                 errors.append(f'Missing: {row["path"]}')
                 continue
             digest = hashlib.sha256()
+            size = 0
             with target.open('rb') as data:
                 for block in iter(lambda: data.read(1024*1024), b''):
+                    if name == 'PACKAGE_MANIFEST.csv' and target.suffix == '.bat':
+                        block = block.replace(b'\r\n', b'\n')
+                    size += len(block)
                     digest.update(block)
-            if target.stat().st_size != int(row['bytes']) or digest.hexdigest() != row['sha256']:
+            if size != int(row['bytes']) or digest.hexdigest() != row['sha256']:
                 errors.append(f'Changed: {row["path"]}')
             checked += 1
 if errors:

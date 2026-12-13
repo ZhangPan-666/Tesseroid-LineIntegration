@@ -1,6 +1,4 @@
-﻿% Read tesseroid gravity forward results.
-
-clc;
+﻿clc;
 clear;
 close all;
 

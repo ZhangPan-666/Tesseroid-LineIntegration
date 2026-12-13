@@ -1,0 +1,12 @@
+package_sha256=f4b65ef312e47ea18aeffd2e22d22d31682196050f97e643e7498a65cb8daec9
+ranks=1800
+nodes=40
+tasks_per_node=45(x40)
+threads_per_rank=1
+cpu_bind=cores
+profile=intel
+mpi=pmi2
+compiler=
+icpc (ICC) 19.1.1.217 20200306
+Copyright (C) 1985-2020 Intel Corporation.  All rights reserved.
+flags=-O2 -std=c++17 -fp-model strict -no-ftz -march=core-avx2

@@ -23,10 +23,13 @@ struct Columns {
     }
 };
 
-template<class Calculate>
-int run(const char* parameters, const char* results, int model_columns, int result_columns,
-        int rank, Calculate calculate) {
+template<std::size_t N>
+int run(int argc, char** argv, work_detail::Execution mode, int rank = 0) {
+    const char* parameters = N == 20 ? "TFG.ForPar" : "TFM.ForPar";
+    const char* results = N == 20 ? "Result_TFG.dat" : "Result_TFM.dat";
     try {
+        if (argc > 2) throw std::invalid_argument("Expected at most one component name.");
+        const unsigned mask = work_detail::output_mask(argc == 2 ? argv[1] : "all", N);
         std::ifstream input(parameters, std::ios::binary);
         input.exceptions(std::ios::badbit | std::ios::failbit);
         double atol, rtol;
@@ -42,20 +45,36 @@ int run(const char* parameters, const char* results, int model_columns, int resu
                 input.read(reinterpret_cast<char*>(block.data.data()), block.data.size() * sizeof(double));
             return block;
         };
-        auto model = read_columns(model_columns);
+        work_detail::Model<N> model{};
+        auto source = read_columns(static_cast<int>(model.size()));
+        for (std::size_t k = 0; k < model.size(); ++k) model[k] = source[static_cast<int>(k)];
         auto points = read_columns(3);
         input.close();
 
-        Columns field(rank == 0 ? points.rows : 0, result_columns);
-        calculate(model, points, field, atol, rtol);
+        std::array<std::vector<double>, N> field;
+        std::array<double*, N> target{};
+        if (rank == 0) {
+            for (std::size_t k = 0; k < N; ++k) {
+                if (!(mask & (1u << k))) continue;
+                field[k].resize(points.rows);
+                target[k] = field[k].data();
+            }
+            std::printf("Computing %s (%d points)\n", argc == 2 ? argv[1] : "all", points.rows);
+        }
+        work_detail::evaluate<N>(mode, source.rows, model, points.rows, points[1], points[0],
+                                 points[2], atol, rtol, target);
         if (rank == 0) {
             std::ofstream output(results, std::ios::binary);
             output.exceptions(std::ios::badbit | std::ios::failbit);
             output.write(reinterpret_cast<const char*>(&points.rows), sizeof(points.rows));
-            for (const auto* block : {&points, &field}) {
-                if (!block->data.empty())
-                    output.write(reinterpret_cast<const char*>(block->data.data()), block->data.size() * sizeof(double));
-            }
+            auto write = [&](const std::vector<double>& values) {
+                if (!values.empty())
+                    output.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(double));
+            };
+            write(points.data);
+            std::vector<double> missing;
+            if (mask != (1u << N) - 1) missing.assign(points.rows, std::numeric_limits<double>::quiet_NaN());
+            for (const auto& column : field) write(column.empty() ? missing : column);
             output.close();
         }
     } catch (const std::exception& error) {
@@ -66,29 +85,6 @@ int run(const char* parameters, const char* results, int model_columns, int resu
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
-}
-
-template<class Estimate>
-int gravity(Estimate estimate, int rank = 0) {
-    return run("TFG.ForPar", "Result_TFG.dat", 7, 20, rank,
-        [&](Columns& model, Columns& points, Columns& field, double atol, double rtol) {
-            estimate(model.rows, model[0], model[1], model[2], model[3], model[4], model[5], model[6],
-                     points.rows, points[1], points[0], points[2], atol, rtol,
-                     field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
-                     field[8], field[9], field[10], field[11], field[12], field[13], field[14],
-                     field[15], field[16], field[17], field[18], field[19]);
-        });
-}
-
-template<class Estimate>
-int magnetic(Estimate estimate, int rank = 0) {
-    return run("TFM.ForPar", "Result_TFM.dat", 9, 10, rank,
-        [&](Columns& model, Columns& points, Columns& field, double atol, double rtol) {
-            estimate(model.rows, model[0], model[1], model[2], model[3], model[4], model[5], model[6],
-                     model[7], model[8], points.rows, points[1], points[0], points[2], atol, rtol,
-                     field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
-                     field[8], field[9]);
-        });
 }
 
 } // namespace forward_file

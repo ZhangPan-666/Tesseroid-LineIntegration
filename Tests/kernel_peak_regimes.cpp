@@ -51,10 +51,10 @@ static Geometry geometry(const Prism& p,EdgeKind kind,double height_km,double ga
         g.point.lon=p.lon2+rad(gap_deg);
         g.t0=std::atan2(std::sin(g.point.lat),
             std::cos(g.point.lat)*std::cos(p.lon2-g.point.lon));
-        g.t0=std::clamp(g.t0,g.a,g.b);
+        g.t0=std::min(std::max(g.t0,g.a),g.b);
         const double c=std::sin(g.point.lat)*std::sin(g.t0)+
             std::cos(g.point.lat)*std::cos(g.t0)*std::cos(g.point.lon-p.lon2);
-        g.gamma=std::acos(std::clamp(c,-1.0,1.0));
+        g.gamma=std::acos(std::min(std::max(c,-1.0),1.0));
     }
     const double radial=std::max(0.0,g.point.r-p.r2);
     g.distance_km=std::sqrt(radial*radial+2*g.point.r*p.r2*(1-std::cos(g.gamma)));
@@ -85,12 +85,12 @@ static std::pair<std::vector<double>,std::vector<double>> gauss_legendre(int n) 
 
 template<class F>
 static std::array<double,20> gauss_vector(const F& f,double a,double b,int n) {
-    const auto [x,w]=gauss_legendre(n);
+    const auto rule=gauss_legendre(n);
     std::array<double,20> out{};
     const double c=0.5*(a+b),h=0.5*(b-a);
     for(int i=0;i<n;++i){
-        const auto y=f(c+h*x[i]);
-        for(int k=0;k<20;++k)out[k]=std::fma(h*w[i],y[k],out[k]);
+        const auto y=f(c+h*rule.first[i]);
+        for(int k=0;k<20;++k)out[k]=std::fma(h*rule.second[i],y[k],out[k]);
     }
     return out;
 }

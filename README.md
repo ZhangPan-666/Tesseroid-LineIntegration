@@ -1,64 +1,63 @@
 # Tesseroid Line Integration
 
-C++17 and MATLAB code for gravity and magnetic forward modelling in spherical geometry. Ordinary **TLI** evaluates the potential and Cartesian derivatives through third order for a homogeneous tesseroid. **TLI-MMSI** combines near-region line integration with far-region surface integration for gridded mass and magnetization shells.
+C++17 and MATLAB software for gravity and magnetic forward modelling in spherical geometry. The [`main` branch](https://github.com/ZhangPan-666/Tesseroid-LineIntegration/tree/main) contains the current source. Record its commit hash when reporting results.
 
-[中文说明](README.zh-CN.md) · [Build](docs/BUILD.md) · [API and units](docs/API.md) · [Method](docs/METHOD.md) · [Reproduction](docs/REPRODUCIBILITY.md) · [Validation](docs/VALIDATION.md)
+[中文说明](README.zh-CN.md) · [Build and run](docs/BUILD.md) · [API and units](docs/API.md) · [Method](docs/METHOD.md) · [Experiments](Works_Zhangetal2026/README.md)
 
-The original `0.1.0-rc.1` publication candidate was prepared from the authors' research snapshot on 2026-10-18. The 2026-12-09 source revision includes regression tests for cancellation in tesseroid and gridded-shell kernels. [Numerical stability report](Tests/numerical_stability.md) The accompanying manuscript is **“An exact line-integral formulation for evaluating tesseroid potentials and their derivatives through third order”**, Pan Zhang and Jinsong Du. The public repository is https://github.com/ZhangPan-666/Tesseroid-LineIntegration. A publication DOI has not yet been assigned.
+## Choose a solver
+
+- **[TLI](C++Codes/)** reduces the volume integral of a homogeneous tesseroid to explicit spherical terms and two pairs of one-dimensional boundary integrals. The batch near-field solver shares transformed quadrature nodes across the requested components. Full output covers the potential and its Cartesian derivatives through order three (20 gravity quantities), or 10 magnetic quantities.
+- **[TLI-MMSI](TLI_MMSI/README.md)** evaluates gridded mass and magnetization shells. For eligible observation grids, weighted TLI treats the near region, shared radial moments cover the transition band, and local solid harmonics represent the far field. Constructing the far-field coefficients still requires source quadrature. A separate path handles uniform shells. Dedicated modes evaluate gravity `Vz`, the magnetic vector or an individual magnetic axis.
+
+The TLI reduction is exact in real arithmetic. Numerical quadrature, interpolation and truncated expansions introduce different errors. A quadrature tolerance alone cannot bound the total error of a shell calculation.
 
 ## Quick start
 
-Requires a C++17 compiler and CMake 3.18 or newer. The default build has no MATLAB, MPI, OpenMP, Eigen, or external-data requirement.
+From the repository root, use CMake 3.18 or later and a C++17 compiler. The default build and six CTest checks need no external models, MPI, OpenMP or MATLAB.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel 2
-ctest --test-dir build -C Release --output-on-failure
+cd build
+ctest -C Release --output-on-failure
+cd ..
 ```
 
-Run `build/tli_example` on a single-configuration generator, or `build/Release/tli_example.exe` with Visual Studio. It prints all 20 components, estimated errors, and convergence flags for a small SI-unit gravity example. See [examples/gravity.cpp](examples/gravity.cpp).
+Run `build/tli_example` or `build/Release/tli_example.exe` with Visual Studio. The [example](examples/gravity.cpp) prints each value with its error estimate and convergence flag. Use the CMake target `Tesseroid::tli` for individual tesseroids or `Tesseroid::mmsi` for shells. Keep the two header implementations in separate programs.
 
-For direct inclusion, add `C++Codes/` to your include path and include `_TLI_estimate.h`. With CMake, use `add_subdirectory(...)` and link `Tesseroid::tli`. The separate shell target is `Tesseroid::mmsi`.
+## MATLAB and units
 
-## MATLAB
+The [MATLAB wrappers](Functions/) expose single-tesseroid TLI. The supplied build script uses Intel oneAPI and Visual Studio on Windows. From the repository root in MATLAB, request just the radial derivative with
 
 ```matlab
 addpath('Functions')
 build_Tesseroid_LineIntegration_mex
 model = [34.8 35.2 119.7 120.3 6341.2 6371.2 2670];
-points = [35.11 120.08 6771.2];
-[V,Vx,Vy,Vz] = Tesseroid_GravityEstimate(model,points,1e-12,1e-9);
+point = [35.11 120.08 6771.2];
+Vz = Tesseroid_GravityEstimate(model, point, 1e-12, 1e-9, 'Vz');
 ```
 
-The MATLAB/Work compatibility interfaces use **degrees and G = 1**. The example above uses kilometres and returns scaled quantities. Multiply by the appropriate physical constant and convert length units as described in [API.md](docs/API.md). The direct C++ API uses **radians** and defaults to SI `G = 6.67430e-11`. These conventions must be kept distinct.
+The example uses degrees, kilometres and scaled gravity with `G = 1`. The C++ `estimate_all` interface uses radians and defaults to the SI gravitational constant. Local axes point north, east and radially outward. Check [component order and units](docs/API.md) before comparing outputs. The `P` wrappers enable OpenMP inside the MEX file.
 
-The `P` wrappers request OpenMP inside the MEX file. They do not use MATLAB `parfor` or require Parallel Computing Toolbox. Serial builds can be requested with `build_Tesseroid_LineIntegration_mex(false)`.
+## Paper and experiments
 
-## Contents
+The software accompanies *An exact line-integral formulation for evaluating tesseroid potentials and their derivatives through third order* by Pan Zhang and Jinsong Du.
 
-| Directory | Purpose |
-| --- | --- |
-| `C++Codes/` | Ordinary TLI headers, serial/OpenMP/MPI drivers and binary-I/O MATLAB scripts |
-| `TLI_MMSI/` | Hybrid gridded-shell headers and four pure-MPI drivers |
-| `Functions/` | MEX gateway, serial and OpenMP MATLAB wrappers, build scripts |
-| `examples/` | Small gravity and MATLAB examples requiring no external data |
-| `Tests/` | Fast release checks and optional kernel-shape research programs |
-| `Works_Zhangetal2026/` | Manuscript experiment sources, plotting scripts and compact summaries |
-| `C++Codes_Cluster/` | Retained standalone ordinary-TLI MPI layout; CMake uses `C++Codes/` |
-| `docs/` | Method, conventions, reproduction, provenance and release notes |
+- [ESM 1](supplementary/ESM_1.pdf) contains validation figures and statistical summaries.
+- [ESM 2](supplementary/ESM_2.pdf) contains mathematical derivations and implementation details.
 
-Large numerical results are supplied separately in `Tesseroid-LineIntegration-data-0.1.0-rc.1.zip`. Extract that archive **into the repository root** to restore its `Works_Zhangetal2026/...` paths. Generated figures, executables, MEX binaries, manuscript drafts and reference-document copies are omitted. External ETOPO/VIM source models and map assets are listed in the reproduction guide.
+[Works_Zhangetal2026](Works_Zhangetal2026/) contains three local validations and four independent MPI experiments. Each MPI directory has a single C++ source file with embedded kernels, a Slurm script and a checksum manifest.
 
-## Numerical scope
+| Experiment | Calculation | Execution |
+| --- | --- | --- |
+| Test1 | Independent high-precision 3D, 2D and 1D calculations | Local |
+| Test3 | Eight analytical components at 2,349 heights per polar configuration | Local |
+| Test4 | Laplace and Poisson identities at three heights | Local |
+| Test2 | Uniform shell on a 1° grid at three heights | MPI |
+| RunTimeTest1 | Individual component timings for one tesseroid | MPI |
+| RunTimeTest2 | Topographic shell at eight spacings, all 20 components and dedicated Vz | MPI |
+| RunTimeTest3 | Magnetized shell at 0.25°, all 10 quantities and the field vector | MPI |
 
-The homogeneous-tesseroid identity is exact; the implementation uses finite-precision quadrature and special branches. The shell method adds interpolation and near-region source approximations. Quadrature tolerance does not bound those modelling errors. Exterior, strict-interior, exact-pole and upper-face cases follow different paths; some material-boundary values are deliberately rejected. Read [METHOD.md](docs/METHOD.md) before using high-order derivatives near a source.
+GitHub includes the source, scripts, compact summaries and both supplements. Large inputs and raw numerical outputs are kept separately. [DATA_MANIFEST.csv](docs/DATA_MANIFEST.csv) lists their relative paths, byte counts and SHA-256 digests. See [build and submission instructions](docs/BUILD.md) for source checks, input preparation and `sbatch run.pbs`.
 
-The two header directories contain distinct kernel variants sharing the `Tesseroid` namespace. Use one variant per translation unit. Do not include both variants or combine their definitions in one linked program. Separate executables are provided for ordinary-TLI and TLI-MMSI validation.
-
-## Citation and license
-
-Use [CITATION.cff](CITATION.cff) for software authorship and the manuscript title above for the associated research. Record the final publication DOI and archive identifier when they are assigned. Software is distributed under the [MIT License](LICENSE). Third-party inputs retain their own terms; this license does not grant rights to external datasets or map assets.
-
-## Delivery synchronization
-
-This public repository is the canonical release record. Every later change to the source code, supplementary PDFs, figures, data documentation, or README files must be rebuilt where applicable, committed, and pushed to the `main` branch before delivery. A local-only change or a package that differs from the current GitHub contents is not a release version.
+[Software citation](CITATION.cff) · [MIT license](LICENSE). External datasets remain subject to their own terms.

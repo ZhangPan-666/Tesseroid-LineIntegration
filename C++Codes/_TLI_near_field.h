@@ -9,6 +9,27 @@
 namespace Tesseroid::detail::near_field {
 
 using Vector = std::array<Real, 3>;
+using Indices = std::vector<std::uint8_t>;
+
+struct Selection {
+    unsigned closure = 0;
+    Indices active, targets;
+    std::vector<JetProduct> square, cube;
+
+    explicit Selection(unsigned mask) {
+        for (const auto& t : jet_products)
+            if (mask & (1u << t.out)) closure |= 1u << t.left;
+        for (std::uint8_t k = 0; k < jet_exponent.size(); ++k) {
+            if (mask & (1u << k)) targets.push_back(k);
+            if (closure & (1u << k)) active.push_back(k);
+        }
+        for (const auto& t : jet_products) {
+            if (!(closure & (1u << t.out)) || !t.left || !t.right) continue;
+            square.push_back(t);
+            if (t.left >= 4 && t.right < 4) cube.push_back(t);
+        }
+    }
+};
 
 struct Taylor {
     std::array<Real, 20> coefficient{};
@@ -16,29 +37,16 @@ struct Taylor {
     Taylor() = default;
     explicit Taylor(Real constant) : coefficient{constant} {}
 
-    Taylor& operator+=(const Taylor& other) {
-        for (std::size_t k = 0; k < coefficient.size(); ++k)
-            coefficient[k] += other.coefficient[k];
-        return *this;
+    Taylor difference(const Taylor& other, const Indices& indices) const {
+        Taylor result;
+        for (const auto k : indices) result.coefficient[k] = coefficient[k] - other.coefficient[k];
+        return result;
     }
 };
 
-inline Taylor operator+(Taylor a, const Taylor& b) { return a += b; }
-
-inline Taylor operator-(Taylor a, const Taylor& b) {
-    for (std::size_t k = 0; k < a.coefficient.size(); ++k)
-        a.coefficient[k] = a.coefficient[k] - b.coefficient[k];
-    return a;
-}
-
-inline Taylor operator*(Taylor value, Real factor) {
-    for (auto& coefficient : value.coefficient) coefficient = coefficient * factor;
-    return value;
-}
-
-inline Taylor multiply_affine(const Taylor& value, Real constant, const Vector& linear) {
+inline Taylor multiply_affine(const Taylor& value, Real constant, const Vector& linear, const Indices& indices) {
     Taylor product;
-    for (std::size_t k = 0; k < jet_exponent.size(); ++k) {
+    for (const auto k : indices) {
         const auto& powers = jet_exponent[k];
         Real term = value.coefficient[k] * constant;
         if (powers.x) term += value.coefficient[ji(powers.x - 1, powers.y, powers.z)] * linear[0];
@@ -57,9 +65,9 @@ struct FixedProduct {
 
     std::vector<Term> terms;
 
-    explicit FixedProduct(const Taylor& factor) {
+    FixedProduct(const Taylor& factor, unsigned closure) {
         for (const auto& term : jet_products)
-            if (factor.coefficient[term.left] != 0)
+            if ((closure & (1u << term.out)) && factor.coefficient[term.left] != 0)
                 terms.push_back({term.right, term.out, factor.coefficient[term.left]});
     }
 
@@ -74,35 +82,30 @@ struct ReciprocalLog {
     Taylor centered_log;
 };
 
-inline const auto centered_products = [] {
-    struct {
-        std::array<JetProduct, 45> square;
-        std::array<JetProduct, 18> cube;
-    } result{};
-    std::size_t square = 0, cube = 0;
-    for (const auto& term : jet_products) {
-        if (term.left && term.right) result.square[square++] = term;
-        if (term.left >= 4 && term.right && term.right < 4) result.cube[cube++] = term;
-    }
-    return result;
-}();
-
-inline ReciprocalLog reciprocal_log(const Taylor& value) {
-    const Real constant = value.coefficient[0];
-    const Real inverse = 1 / constant;
-    Taylor normalized, square, cube;
-    for (std::size_t k = 1; k < jet_exponent.size(); ++k)
-        normalized.coefficient[k] = value.coefficient[k] * inverse;
-    for (const auto& term : centered_products.square)
-        square.coefficient[term.out] += normalized.coefficient[term.left] * normalized.coefficient[term.right];
-    for (const auto& term : centered_products.cube)
-        cube.coefficient[term.out] += square.coefficient[term.left] * normalized.coefficient[term.right];
+inline ReciprocalLog reciprocal_log(const Taylor& value, const Selection& selection) {
+    const Real inverse = 1 / value.coefficient[0];
     ReciprocalLog result{Taylor(inverse), Taylor{}};
-    for (std::size_t k = 1; k < jet_exponent.size(); ++k) {
-        result.reciprocal.coefficient[k] =
-            (square.coefficient[k] - normalized.coefficient[k] - cube.coefficient[k]) * inverse;
-        result.centered_log.coefficient[k] = normalized.coefficient[k] -
-            0.5 * square.coefficient[k] + reciprocals[3] * cube.coefficient[k];
+    if (selection.closure == 1) return result;
+    Taylor normalized, square, cube;
+    for (const auto k : selection.active)
+        if (k) normalized.coefficient[k] = value.coefficient[k] * inverse;
+    for (const auto& term : selection.square)
+        square.coefficient[term.out] += normalized.coefficient[term.left] * normalized.coefficient[term.right];
+    for (const auto& term : selection.cube)
+        cube.coefficient[term.out] += square.coefficient[term.left] * normalized.coefficient[term.right];
+    for (const auto k : selection.active) {
+        if (!k) continue;
+        Real r = -normalized.coefficient[k], l = normalized.coefficient[k];
+        if (k >= 4) {
+            r = square.coefficient[k] + r;
+            l = l - 0.5 * square.coefficient[k];
+        }
+        if (k >= 10) {
+            r = r - cube.coefficient[k];
+            l += reciprocals[3] * cube.coefficient[k];
+        }
+        result.reciprocal.coefficient[k] = r * inverse;
+        result.centered_log.coefficient[k] = l;
     }
     return result;
 }
@@ -130,28 +133,34 @@ inline Taylor inverse_radial_taylor(Real radius) {
     return result;
 }
 
-inline Taylor distance_taylor(const Vector& displacement, Real squared_distance) {
+inline Taylor distance_taylor(const Vector& displacement, Real squared_distance, unsigned closure) {
     const Real distance = sqrt(squared_distance);
-    const Real inverse = 1 / distance;
-    const Real inverse_squared = inverse * inverse;
-    const Vector unit{displacement[0] * inverse, displacement[1] * inverse, displacement[2] * inverse};
     Taylor result(distance);
-    for (int i = 0; i < 3; ++i) result.coefficient[i + 1] = unit[i];
+    if (closure == 1) return result;
+    const Real inverse = 1 / distance;
+    Vector unit{};
+    for (int i = 0; i < 3; ++i)
+        if (closure & (2u << i)) result.coefficient[i + 1] = unit[i] = displacement[i] * inverse;
+    if (closure < (1u << 4)) return result;
+    const Real inverse_squared = inverse * inverse;
     for (int i = 0; i < 3; ++i) {
         for (int j = i; j < 3; ++j) {
-            const Real pair = unit[i] * unit[j];
             const auto x = (i == 0) + (j == 0);
             const auto y = (i == 1) + (j == 1);
             const auto z = (i == 2) + (j == 2);
-            result.coefficient[ji(x, y, z)] = (Real(i == j) - pair) * inverse * (i == j ? 0.5 : 1.0);
+            const auto ij = ji(x, y, z);
+            if (!(closure & (1u << ij))) continue;
+            const Real pair = unit[i] * unit[j];
+            result.coefficient[ij] = (Real(i == j) - pair) * inverse * (i == j ? 0.5 : 1.0);
             for (int k = j; k < 3; ++k) {
+                const auto ijk = ji(x + (k == 0), y + (k == 1), z + (k == 2));
+                if (!(closure & (1u << ijk))) continue;
                 Real triple = 3 * pair * unit[k];
                 if (i == j) triple = triple - unit[k];
                 if (i == k) triple = triple - unit[j];
                 if (j == k) triple = triple - unit[i];
                 const Real normalization = i == k ? reciprocals[6] : Real(i == j || j == k ? 0.5 : 1.0);
-                result.coefficient[ji(x + (k == 0), y + (k == 1), z + (k == 2))] =
-                    triple * inverse_squared * normalization;
+                result.coefficient[ijk] = triple * inverse_squared * normalization;
             }
         }
     }
@@ -194,56 +203,70 @@ struct EndpointValue {
 struct RadialEndpoint {
     Real radius;
     Real gap;
-    Taylor outer_shift;
-    Taylor inner_shift;
+    Real outer_shift;
     FixedProduct outer_factor;
     FixedProduct inner_factor;
 
-    RadialEndpoint(Real boundary, const Taylor& radial, const Taylor& inverse_radial)
+    RadialEndpoint(Real boundary, const Taylor& radial, const Taylor& inverse_radial, const Selection& selection)
         : radius(boundary), gap(radial.coefficient[0] - boundary),
-          outer_shift(radial + Taylor(radius)),
-          inner_shift(gap < 0 ? Taylor(radius) - radial : radial - Taylor(radius)),
-          outer_factor(factor(radial, inverse_radial, true)),
-          inner_factor(factor(radial, inverse_radial, false)) {}
+          outer_shift(radial.coefficient[0] + radius),
+          outer_factor(factor(radial, inverse_radial, true, selection.active), selection.closure),
+          inner_factor(factor(radial, inverse_radial, false, selection.active), selection.closure) {}
 
-    Taylor factor(const Taylor& radial, const Taylor& inverse_radial, bool outer) const {
+    Taylor factor(const Taylor& radial, const Taylor& inverse_radial, bool outer, const Indices& active) const {
         const Real observation_radius = radial.coefficient[0];
-        Taylor result = (inverse_radial * (2 * radius * radius) - radial) * (radius * reciprocals[3]);
-        if (!outer) result = result * -1;
-        result.coefficient[0] = (outer ? (2 * radius - observation_radius) * (observation_radius + radius)
+        const Real twice_squared = 2 * radius * radius, third = radius * reciprocals[3];
+        Taylor result;
+        for (const auto k : active) {
+            const Real term = (inverse_radial.coefficient[k] * twice_squared - radial.coefficient[k]) * third;
+            result.coefficient[k] = outer ? term : -term;
+        }
+        result.coefficient[0] = (outer ? (2 * radius - observation_radius) * outer_shift
                                        : gap * (observation_radius + 2 * radius)) *
-            (radius * reciprocals[3] / observation_radius);
+            (third / observation_radius);
         return result;
     }
 
-    EndpointValue evaluate(const Geometry& geometry, Real observation_radius) const {
+    EndpointValue evaluate(const Geometry& geometry, const Taylor& radial, const Selection& selection) const {
         const Vector displacement{-radius * geometry.direction[0], -radius * geometry.direction[1],
                                   gap + radius * geometry.chord};
-        const Real squared_distance = gap * gap + 2 * radius * observation_radius * geometry.chord;
-        const Taylor distance = distance_taylor(displacement, squared_distance);
-        const Taylor outer_sum = distance + outer_shift;
-        const Taylor inner_sum = distance + inner_shift;
-        const auto outer = reciprocal_log(outer_sum);
-        const auto inner = reciprocal_log(inner_sum);
-        Taylor algebraic = distance * -1;
-        outer_factor.add_to(algebraic, outer.reciprocal);
-        inner_factor.add_to(algebraic, inner.reciprocal);
-        if (gap < 0) return {algebraic, outer.centered_log + inner.centered_log,
-            (outer_sum.coefficient[0] * inner_sum.coefficient[0]) / (2 * radius)};
-        return {algebraic, outer.centered_log - inner.centered_log,
-            outer_sum.coefficient[0] * inner.reciprocal.coefficient[0]};
+        const Real squared_distance = gap * gap + 2 * radius * radial.coefficient[0] * geometry.chord;
+        const Taylor distance = distance_taylor(displacement, squared_distance, selection.closure);
+        const bool inside = gap < 0;
+        Taylor outer_sum(distance.coefficient[0] + outer_shift), inner_sum(distance.coefficient[0] + abs(gap));
+        EndpointValue result;
+        for (const auto k : selection.active) {
+            result.algebraic.coefficient[k] = -distance.coefficient[k];
+            if (!k) continue;
+            const Real shift = radial.coefficient[k];
+            outer_sum.coefficient[k] = distance.coefficient[k] + shift;
+            inner_sum.coefficient[k] = inside ? distance.coefficient[k] - shift : outer_sum.coefficient[k];
+        }
+        const auto outer = reciprocal_log(outer_sum, selection);
+        const auto inner = reciprocal_log(inner_sum, selection);
+        outer_factor.add_to(result.algebraic, outer.reciprocal);
+        inner_factor.add_to(result.algebraic, inner.reciprocal);
+        for (const auto k : selection.active) {
+            const Real term = inner.centered_log.coefficient[k];
+            result.centered_log.coefficient[k] = outer.centered_log.coefficient[k] + (inside ? term : -term);
+        }
+        result.log_argument = inside ? (outer_sum.coefficient[0] * inner_sum.coefficient[0]) / (2 * radius)
+                                     : outer_sum.coefficient[0] * inner.reciprocal.coefficient[0];
+        return result;
     }
 };
 
 struct Kernel {
+    const Selection& selection;
     Real radius, sine_latitude, cosine_latitude;
     Taylor radial, inverse_radial;
     RadialEndpoint lower, upper;
 
-    Kernel(Real observation_radius, const std::pair<Real, Real>& latitude, Real inner, Real outer)
-        : radius(observation_radius), sine_latitude(latitude.first), cosine_latitude(latitude.second),
+    Kernel(Real observation_radius, const std::pair<Real, Real>& latitude, Real inner, Real outer,
+           const Selection& selected)
+        : selection(selected), radius(observation_radius), sine_latitude(latitude.first), cosine_latitude(latitude.second),
           radial(radial_taylor(radius)), inverse_radial(inverse_radial_taylor(radius)),
-          lower(inner, radial, inverse_radial), upper(outer, radial, inverse_radial) {}
+          lower(inner, radial, inverse_radial, selection), upper(outer, radial, inverse_radial, selection) {}
 
     Geometry geometry(const Line& line, Real parameter) const {
         const HalfAngle moving(parameter);
@@ -268,9 +291,9 @@ struct Kernel {
 
     Taylor operator()(const Line& line, Real parameter) const {
         const Geometry g = geometry(line, parameter);
-        const auto first = lower.evaluate(g, radius);
-        const auto last = upper.evaluate(g, radius);
-        Taylor logarithm = last.centered_log - first.centered_log;
+        const auto first = lower.evaluate(g, radial, selection);
+        const auto last = upper.evaluate(g, radial, selection);
+        Taylor logarithm = last.centered_log.difference(first.centered_log, selection.active);
         Real denominator = first.log_argument;
         if (!(lower.gap < 0) && upper.gap < 0) {
             Taylor projection = radial;
@@ -278,31 +301,40 @@ struct Kernel {
             projection.coefficient[1] = -g.direction[0];
             projection.coefficient[2] = -g.direction[1];
             projection.coefficient[3] = g.chord;
-            logarithm = logarithm - reciprocal_log(projection).centered_log;
+            const auto correction = reciprocal_log(projection, selection);
+            logarithm = logarithm.difference(correction.centered_log, selection.active);
             denominator = denominator * projection.coefficient[0];
         }
-        logarithm.coefficient[0] = log(last.log_argument / denominator);
-        const Taylor primitive = last.algebraic - first.algebraic -
-            multiply_affine(logarithm, radius * g.direction[2], g.direction);
-        return multiply_affine(primitive, radius * g.normal[2], g.normal);
+        if (selection.targets.front() < 10) logarithm.coefficient[0] = log(last.log_argument / denominator);
+        Taylor primitive = multiply_affine(logarithm, radius * g.direction[2], g.direction, selection.active);
+        for (const auto k : selection.active)
+            primitive.coefficient[k] = last.algebraic.coefficient[k] - first.algebraic.coefficient[k] -
+                                       primitive.coefficient[k];
+        return multiply_affine(primitive, radius * g.normal[2], g.normal, selection.targets);
     }
 
     Taylor spherical_term(Real solid_angle) const {
-        const Real lo=lower.radius,hi=upper.radius,width=hi-lo;
-        if(radius<lo) return Taylor(width*(hi+lo)*solid_angle);
-        const Real below=(2*reciprocals[3])*width*(hi*hi+hi*lo+lo*lo);
-        if(!(radius<hi)) return inverse_radial*(below*solid_angle);
-        Taylor squared_radius(radius*radius);
-        squared_radius.coefficient[ji(0,0,1)]=2*radius;
-        squared_radius.coefficient[ji(2,0,0)]=squared_radius.coefficient[ji(0,2,0)]=
-            squared_radius.coefficient[ji(0,0,2)]=1;
-        Taylor term=Taylor(hi*hi)-squared_radius*reciprocals[3]-
-                    inverse_radial*(2*lo*lo*lo*reciprocals[3]);
-        term.coefficient[0]=(hi-radius)*(hi+radius)+2*reciprocals[3]*
-            (radius-lo)*(radius*radius+radius*lo+lo*lo)/radius;
-        term.coefficient[ji(0,0,1)]=-2*reciprocals[3]*(radius-lo)*
-            (radius*radius+radius*lo+lo*lo)/(radius*radius);
-        return term*solid_angle;
+        const Real lo = lower.radius, hi = upper.radius, width = hi - lo;
+        if (radius < lo) return Taylor(width * (hi + lo) * solid_angle);
+        Taylor term;
+        if (!(radius < hi)) {
+            const Real below = (2 * reciprocals[3]) * width * (hi * hi + hi * lo + lo * lo) * solid_angle;
+            for (const auto k : selection.targets) term.coefficient[k] = inverse_radial.coefficient[k] * below;
+            return term;
+        }
+        const Real core = 2 * lo * lo * lo * reciprocals[3];
+        const Real shell = 2 * reciprocals[3] * (radius - lo) * (radius * radius + radius * lo + lo * lo);
+        for (const auto k : selection.targets) {
+            Real value;
+            if (k == 0) value = (hi - radius) * (hi + radius) + shell / radius;
+            else if (k == ji(0, 0, 1)) value = -shell / (radius * radius);
+            else {
+                if (k == ji(2, 0, 0) || k == ji(0, 2, 0) || k == ji(0, 0, 2)) value = -reciprocals[3];
+                value = value - inverse_radial.coefficient[k] * core;
+            }
+            term.coefficient[k] = value * solid_angle;
+        }
+        return term;
     }
 };
 
@@ -368,7 +400,9 @@ inline Taylor integrate_panel(const Kernel& kernel, const LineMapping& mapping,
             argument = mapping.center + mapping.width * hyperbolic.first;
             weight = weight * mapping.width * hyperbolic.second;
         }
-        result += kernel(mapping.line, argument) * weight;
+        const auto value = kernel(mapping.line, argument);
+        for (const auto k : kernel.selection.targets)
+            result.coefficient[k] += value.coefficient[k] * weight;
     };
     for (std::size_t i = 0; i < rule.pairs; ++i) {
         const auto& node = rule.nodes[i];
@@ -398,6 +432,7 @@ struct Integral {
 inline bool integrate(
     const Kernel& kernel, const std::array<LineMapping, 4>& mappings, const Taylor& spherical,
     const std::array<bool, 20>& symmetry, const IntegralOptions& options, Integral& result) {
+    const auto& targets = kernel.selection.targets;
     constexpr std::size_t initial_cost = rules[0].evaluations() + rules[1].evaluations();
     std::size_t initial_count = 0;
     for (const auto& mapping : mappings) initial_count += mapping.splits.size() - 1;
@@ -410,7 +445,7 @@ inline bool integrate(
         evaluations += initial_cost;
         const Taylor coarse = integrate_panel(kernel, mappings[line], lower, upper, rules[0]);
         const Taylor fine = integrate_panel(kernel, mappings[line], lower, upper, rules[1]);
-        return Panel{line, lower, upper, 1, fine, fine - coarse};
+        return Panel{line, lower, upper, 1, fine, fine.difference(coarse, targets)};
     };
     for (std::size_t i = 0; i < mappings.size(); ++i) {
         const auto& splits = mappings[i].splits;
@@ -419,20 +454,22 @@ inline bool integrate(
     }
 
     for (int step = 0; ; ++step) {
-        result = {spherical, Taylor{}, Taylor{}, evaluations, panels.size()};
+        result = {Taylor{}, Taylor{}, Taylor{}, evaluations, panels.size()};
         std::array<Real, 20> tolerance{};
-        for (std::size_t k = 0; k < symmetry.size(); ++k)
+        for (const auto k : targets) {
+            result.value.coefficient[k] = spherical.coefficient[k];
             result.absolute.coefficient[k] = abs(spherical.coefficient[k]);
+        }
         for (const auto& panel : panels) {
-            result.value += panel.fine;
-            for (std::size_t k = 0; k < symmetry.size(); ++k) {
+            for (const auto k : targets) {
+                result.value.coefficient[k] += panel.fine.coefficient[k];
                 result.absolute.coefficient[k] += abs(panel.fine.coefficient[k]);
                 result.error.coefficient[k] += abs(panel.difference.coefficient[k]);
             }
         }
 
         bool accepted = true;
-        for (std::size_t k = 0; k < symmetry.size(); ++k) {
+        for (const auto k : targets) {
             auto& value = result.value.coefficient[k];
             auto& error = result.error.coefficient[k];
             auto& absolute = result.absolute.coefficient[k];
@@ -448,7 +485,7 @@ inline bool integrate(
         double worst_ratio = -1;
         for (std::size_t i = 0; i < panels.size(); ++i) {
             const auto& panel = panels[i];
-            for (std::size_t k = 0; k < symmetry.size(); ++k) {
+            for (const auto k : targets) {
                 if (!(result.error.coefficient[k] > tolerance[k])) continue;
                 const double local_error = static_cast<double>(abs(panel.difference.coefficient[k]));
                 const double goal = static_cast<double>(tolerance[k]);
@@ -468,7 +505,7 @@ inline bool integrate(
             evaluations += rule.evaluations();
             ++panel.level;
             const Taylor fine = integrate_panel(kernel, mappings[panel.line], panel.lower, panel.upper, rule);
-            panel.difference = fine - panel.fine;
+            panel.difference = fine.difference(panel.fine, targets);
             panel.fine = fine;
         } else {
             if (remaining < 2 * initial_cost || panels.size() == options.max_intervals) return true;
@@ -481,8 +518,9 @@ inline bool integrate(
 }
 
 inline bool evaluate(const Prism& prism, const Point& point, bool degrees,
-                     double gravitational_constant, const IntegralOptions& options, Integral& integral) {
-    if (prism.density == 0 || gravitational_constant == 0) {
+                     double gravitational_constant, const IntegralOptions& options, Integral& integral,
+                     unsigned mask = (1u << 20) - 1u) {
+    if (!(mask & ((1u << 20) - 1u)) || prism.density == 0 || gravitational_constant == 0) {
         integral = Integral{};
         return true;
     }
@@ -504,7 +542,8 @@ inline bool evaluate(const Prism& prism, const Point& point, bool degrees,
     const Real radius = std::frexp(point.r, &length_exponent);
     const Real inner = std::ldexp(prism.r1, -length_exponent);
     const Real outer = std::ldexp(prism.r2, -length_exponent);
-    const Kernel kernel(radius, sincos(latitude), inner, outer);
+    const Selection selection(mask);
+    const Kernel kernel(radius, sincos(latitude), inner, outer, selection);
     const std::array<LineMapping, 4> mappings{{
         map_line(kernel, {EdgeKind::Latitude, -1, west, east, HalfAngle(south)}),
         map_line(kernel, {EdgeKind::Latitude, +1, west, east, HalfAngle(north)}),
@@ -515,7 +554,7 @@ inline bool evaluate(const Prism& prism, const Point& point, bool degrees,
     const Real solid_angle = 2 * sincos(latitude + (south + north) * 0.5).second *
         sincos((north - south) * 0.5).first * (east - west);
     std::array<bool, 20> symmetry{};
-    for (std::size_t k = 0; k < symmetry.size(); ++k) {
+    for (const auto k : selection.targets) {
         const auto& powers = jet_exponent[k];
         symmetry[k] = (west == -east && powers.y % 2) ||
                       (point.lat == 0 && south == -north && powers.x % 2);
@@ -524,7 +563,7 @@ inline bool evaluate(const Prism& prism, const Point& point, bool degrees,
         return false;
 
     const Real scale = Real(gravitational_constant) * prism.density * 0.5;
-    for (std::size_t k = 0; k < symmetry.size(); ++k) {
+    for (const auto k : selection.targets) {
         const auto& powers = jet_exponent[k];
         const int exponent = (2 - powers.x - powers.y - powers.z) * length_exponent;
         const Real factor = scale * factorial(powers.x) * factorial(powers.y) * factorial(powers.z);

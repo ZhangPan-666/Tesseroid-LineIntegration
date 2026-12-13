@@ -1,79 +1,43 @@
-%% Plot magnetic potential, field, and gradient components
-% TLI-MMSI port of the original
-%
-% The ResultM.dat file is produced by the TLI-MMSI cluster drivers
-%   TLI_MMSI/Work1_MagnetizationShellIntegrationMPI (all 10 magnetic
-%   quantities)
-%   TLI_MMSI/Work2_MagnetizationShellIntegrationVectorMPI (Vx, Vy, Vz only)
-%
-% The Work2 driver keeps the Work1 magnetic-result binary layout
-% (Longitude, Latitude, Radius, V, Vx, Vy, Vz, Vxx, Vxy, Vyy, Vzx, Vzy, Vzz)
-% with V = Vxx = Vxy = Vyy = Vzx = Vzy = Vzz = 0.
+function PlotRunTimeTest3Magnetic(action, outFile)
+if nargin
+    assert(nargin==2 && strcmp(action,'prepare'), ...
+        'Use PlotRunTimeTest3Magnetic or PlotRunTimeTest3Magnetic(''prepare'',outFile).');
+    writeMagnetic(outFile);
+    return
+end
 
-clc;
-clear;
-close all;
-
-%% Input
-
-InputFile = 'ResultM.dat';
-OutputName = 'fig9';
-
-ComponentNames = {'V','Vx','Vy','Vz','Vxx','Vxy','Vyy','Vzx','Vzy','Vzz'};
+DataDirectory = fileparts(mfilename('fullpath'));
+ClusterDirectory = fullfile(DataDirectory,'Results_RT3');
+if isfile(fullfile(ClusterDirectory,'RunTimeRecord.m'))
+    DataDirectory = ClusterDirectory;
+end
 PanelLabels = {'(a)','(b)','(c)','(d)','(e)', ...
     '(f)','(g)','(h)','(i)','(j)'};
 UnitLabels = {'mT\cdot m','nT','nT','nT', ...
     'pT/m','pT/m','pT/m','pT/m','pT/m','pT/m'};
-ConversionFactors = [0.1, repmat(100, 1, 9)];
+% Radii in km, volume magnetization in A/m, outward third axis.
+ConversionFactors = [-0.1, repmat(100, 1, 9)];
 
-run('RunTimeRecord.m');
-assert(exist('RunTime','var')==1 && size(RunTime,2)>=3, ...
-    'RunTimeRecord.m must define RunTime as [grid, timeAll10, timeVector].');
-assert(all(isfinite(RunTime(:,2))) && all(isfinite(RunTime(:,3))), ...
-    'RunTimeRecord.m must contain finite measured TLI-MMSI wall-clock times.');
-
-M = readMSIMResults(InputFile);
-
-LongitudeAxis = unique(M.Longitude, 'stable');
-LatitudeAxis = unique(M.Latitude, 'stable');
-numLongitude = numel(LongitudeAxis);
-numLatitude = numel(LatitudeAxis);
-assert(numLongitude*numLatitude == M.NumCoordinates, ...
+[Data.Longitude,Data.Latitude,PlotData] = readMSIMResults(fullfile(DataDirectory,'ResultM.dat'));
+LongitudeAxis = unique(Data.Longitude,'stable');
+LatitudeAxis = unique(Data.Latitude,'stable');
+assert(numel(LongitudeAxis)*numel(LatitudeAxis)==size(PlotData,1), ...
     'The observation coordinates do not form a regular grid.');
-
-LongitudeGrid = reshape(M.Longitude, numLatitude, numLongitude);
-LatitudeGrid = reshape(M.Latitude, numLatitude, numLongitude);
-PlotData = cell(1, numel(ComponentNames));
-ColourRanges = zeros(numel(ComponentNames), 2);
-
-for componentIndex = 1:numel(ComponentNames)
-    % C++ returns the kernel combinations before mu0/(4*pi), with radii in km.
-    values = M.(ComponentNames{componentIndex}) .* ...
-        ConversionFactors(componentIndex);
-    PlotData{componentIndex} = reshape(values, numLatitude, numLongitude);
-    ColourRanges(componentIndex, :) = componentColourRange(values);
-end
-
-% Use a fixed potential range that retains the full computed extrema while
-% improving contrast across the predominantly negative regional field.
-ColourRanges(1, :) = [-8, 1];
-
-ColourMap = makeDivergingColourMap(256);
-
-%% Work1/SAGP_Contour settings
+PlotData = PlotData.*ConversionFactors;
 
 GeoContourDirectory = getenv('TLI_GEOCONTOUR_DIR');
-assert(isfolder(GeoContourDirectory), 'Set TLI_GEOCONTOUR_DIR to the external map plotting assets.');
 addpath(GeoContourDirectory);
 
-Coordinate.LonStart = min(LongitudeGrid, [], 'all');
-Coordinate.LonEnd = max(LongitudeGrid, [], 'all');
-Coordinate.LatStart = min(LatitudeGrid, [], 'all');
-Coordinate.LatEnd = max(LatitudeGrid, [], 'all');
+Coordinate.LonStart = min(LongitudeAxis);
+Coordinate.LonEnd = max(LongitudeAxis);
+Coordinate.LatStart = min(LatitudeAxis);
+Coordinate.LatEnd = max(LatitudeAxis);
 Coordinate.dLon = median(diff(LongitudeAxis));
 Coordinate.dLat = median(diff(LatitudeAxis));
 
-Contour.ContourColorMap = ColourMap;
+Position = [-100;-25;0;25;100];
+RGB = [0 60 115;135 190 200;255 255 220;240 180 195;230 0 20];
+Contour.ContourColorMap = interp1(Position,RGB,linspace(-100,100,256),'linear')/255;
 
 BoundaryDirectory = fullfile(GeoContourDirectory, ...
     'Coast and National Boundary');
@@ -105,8 +69,6 @@ LonLatLine.TextFont = 'Times New Roman';
 LonLatLine.TextWeight = 'normal';
 LonLatLine.TextFontSize = 22;
 
-%% Plot
-
 F = figure('Color', 'white', 'Visible', 'off');
 F.Units = 'pixels';
 F.Position = [50,50,2300,1050];
@@ -117,19 +79,21 @@ axisLeft = [0.022,0.214,0.406,0.598,0.790];
 axisBottom = [0.515,0.170];
 plotBoxHeight = axisWidth * F.Position(3) / F.Position(4);
 colourBarHeight = 0.84 * plotBoxHeight;
-ColourBars = gobjects(1, numel(ComponentNames));
+ColourBars = gobjects(1, size(PlotData,2));
 
-for componentIndex = 1:numel(ComponentNames)
+for componentIndex = 1:size(PlotData,2)
     row = ceil(componentIndex/5);
     column = mod(componentIndex-1, 5) + 1;
     axisPosition = [axisLeft(column),axisBottom(row),axisWidth,axisHeight];
     AxisP = axes(F, 'Position', axisPosition);
     AxisP.PositionConstraint = 'innerposition';
 
-    Data.Longitude = LongitudeGrid(:);
-    Data.Latitude = LatitudeGrid(:);
-    Data.PlotData = PlotData{componentIndex}(:);
-    Contour.ContourRange = ColourRanges(componentIndex, :);
+    Data.PlotData = PlotData(:,componentIndex);
+    if componentIndex==1
+        Contour.ContourRange = [-1,8];
+    else
+        Contour.ContourRange = componentColourRange(Data.PlotData);
+    end
     LonLatLine.TextShow = componentIndex == 1;
     SAGP_Contour(AxisP, Data, Coordinate, Contour, Coast, LonLatLine);
 
@@ -159,7 +123,7 @@ for componentIndex = 1:numel(ComponentNames)
     ColourBar.Label.FontName = 'Times New Roman';
     ColourBar.Label.FontSize = 19;
     if componentIndex == 1
-        ColourBar.Ticks = [-8,-6,-4,-2,0,1];
+        ColourBar.Ticks = [-1,0,2,4,6,8];
     end
     ColourBars(componentIndex) = ColourBar;
 end
@@ -167,41 +131,30 @@ end
 % Later axes must not obscure colour-bar ticks or labels from earlier panels.
 uistack(ColourBars, 'top');
 
-%% Export
-
 drawnow;
-exportgraphics(F, [OutputName '.png'], ...
-    'Resolution', 600, 'BackgroundColor', 'white');
-exportgraphics(F, [OutputName '.jpg'], ...
+exportgraphics(F,fullfile(DataDirectory,'fig9.png'), ...
     'Resolution', 600, 'BackgroundColor', 'white');
 close(F);
 
-%% Local functions
-
-function M = readMSIMResults(filename)
-fid = fopen(filename, 'r', 'ieee-le');
-assert(fid ~= -1, 'Failed to open result file: %s', filename);
-cleaner = onCleanup(@() fclose(fid));
-
-M = struct();
-M.NumCoordinates = double(fread(fid, 1, 'int32'));
-assert(~isempty(M.NumCoordinates) && M.NumCoordinates > 0, ...
-    'Failed to read NumCoordinates from %s.', filename);
-
-fieldNames = {'Longitude','Latitude','Radius','V','Vx','Vy','Vz', ...
-    'Vxx','Vxy','Vyy','Vzx','Vzy','Vzz'};
-for fieldIndex = 1:numel(fieldNames)
-    M.(fieldNames{fieldIndex}) = fread(fid, M.NumCoordinates, 'double');
-    assert(numel(M.(fieldNames{fieldIndex})) == M.NumCoordinates, ...
-        'Incomplete %s array in %s.', fieldNames{fieldIndex}, filename);
 end
+
+function [lon,lat,values] = readMSIMResults(filename)
+fid = fopen(filename,'r','ieee-le');
+assert(fid~=-1,'Failed to open result file: %s',filename);
+cleanup = onCleanup(@() fclose(fid));
+n = fread(fid,1,'int32');
+assert(~isempty(n) && n>0,'Invalid coordinate count in %s.',filename);
+lon = fread(fid,n,'double');
+lat = fread(fid,n,'double');
+fseek(fid,8*n,'cof');
+[values,count] = fread(fid,[n 10],'double');
+assert(count==10*n && isempty(fread(fid,1,'uint8')) && ...
+    all(isfinite(values),'all'),'Invalid magnetic output in %s.',filename);
 end
 
 function colourRange = componentColourRange(values)
-minimumValue = min(values, [], 'all', 'omitnan');
-maximumValue = max(values, [], 'all', 'omitnan');
-assert(isfinite(minimumValue) && isfinite(maximumValue), ...
-    'Component contains no finite values.');
+minimumValue = min(values);
+maximumValue = max(values);
 
 if minimumValue < 0 && maximumValue > 0
     limit = max(abs([minimumValue, maximumValue]));
@@ -215,15 +168,16 @@ else
 end
 end
 
-function colourMap = makeDivergingColourMap(numberOfColours)
-position = [-100;-25;0;25;100];
-red = [0;135;255;240;230];
-green = [60;190;255;180;0];
-blue = [115;200;220;195;20];
-
-queryPosition = linspace(min(position), max(position), numberOfColours);
-colourMap = [ ...
-    interp1(position, red, queryPosition, 'linear')', ...
-    interp1(position, green, queryPosition, 'linear')', ...
-    interp1(position, blue, queryPosition, 'linear')'] ./ 255;
+function writeMagnetic(outFile)
+model = readmatrix(fullfile(getenv('TLI_REFERENCE_ROOT'),'Applications','Magnetic','7-VIMModel.dat'));
+assert(isequal(size(model),[1440*720 9]),'Unexpected VIM grid size.');
+fid = fopen(outFile,'w','ieee-le');
+assert(fid>=0,'Cannot open %s.',outFile);
+cleanup = onCleanup(@() fclose(fid));
+fwrite(fid,[1e-16 1e-16 -179.875 179.875 -89.875 89.875 0.25 0.25],'double');
+fwrite(fid,[1440 720],'int32');
+fwrite(fid,model(:,[6 5 7 8 9]),'double');
+[lon,lat] = meshgrid(130:0.05:150,10:0.05:40);
+fwrite(fid,numel(lon),'int32');
+fwrite(fid,[lon(:),lat(:),6386.2*ones(numel(lon),1)],'double');
 end

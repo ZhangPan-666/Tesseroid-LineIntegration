@@ -30,7 +30,7 @@ int main() {
             const double err=std::abs(value[k]-ref[k]);
             const int order=component_order(static_cast<Component>(k));
             if(!std::isfinite(value[k]) || err>2e-7*order_scale[order]) {
-                std::cerr << "shell r=" << r << ' ' << component_name(static_cast<Component>(k)) << " error=" << err << '\n';return 1;
+                std::cerr << "shell r=" << r << ' ' << "index=" << k << " error=" << err << '\n';return 1;
             }
         }
         std::cout << "Closed-form shell reference passed at radius " << r << '\n';

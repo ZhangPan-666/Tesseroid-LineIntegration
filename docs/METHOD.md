@@ -1,46 +1,103 @@
-# Method and implementation scope
+# Numerical method
 
-This description follows the supplied Zhang–Du manuscript and the packaged source. The manuscript and supplementary derivations are not redistributed in this software archive.
+## Homogeneous tesseroid
 
-## Homogeneous tesseroid TLI
+The positive Newtonian potential follows from a source field
+`(y − x)/(2 |y − x|)` with divergence `1/|y − x|`. Adding a curl makes
+the normal flux constant on each radial face. Integrating out source
+radius on the other faces leaves two oriented pairs of line integrals.
 
-For positive Newtonian potential, start with the divergence field `F0=(y-x)/(2|y-x|)`, whose source divergence is `1/|y-x|`. A curl correction leaves that divergence unchanged and makes normal flux constant on a source sphere. The spherical-face contribution becomes explicit. Analytical integration in source radius removes the radial variable from the four lateral faces, leaving two oriented pairs of boundary-curve integrals.
+```text
+V = (G ρ / 2) [C₀ + I_latitude + I_longitude]
+C₀ = [r₂² m(r₂) − r₁² m(r₁)] Δλ (sin φ₂ − sin φ₁)
+m(a) = 1 − r²/(3a²)  for r < a
+       2/3            for r = a
+       2a/(3r)        for r > a
+```
 
-In the manuscript notation,
+Here `r` is the observation radius. Cartesian Taylor coefficients
+give derivatives through third order with the observation frame held
+fixed. Half-angle distances, radial gaps, rationalized differences and
+local series limit cancellation. The reduction is exact. The remaining
+integrals are evaluated numerically.
 
-`V = (G rho / 2) [C0 + I_latitude + I_longitude]`,
+### Quadrature and domain
 
-where `C0=(r2² m(r2)-r1² m(r1)) Δlongitude (sin(lat2)-sin(lat1))`. The sphere-mean coefficient is `m(a)=1-r²/(3a²)` for `r<a`, `2/3` at equality and `2a/(3r)` for `r>a`.
+- **Componentwise evaluation.** A geometric projection on the nearer
+  edge of each pair supplies a split point. A cosine map clusters nodes
+  there. Adaptive Gauss–Kronrod uses order 21 for narrow nearby kernels
+  and 15 otherwise, with at most 10,000 evaluations and 500 intervals
+  per transformed piece, subject to lower caller limits.
+- **Joint near-field evaluation.** For eligible regular points, the
+  array evaluator shares nodes across requested derivatives. It uses
+  two-word arithmetic, a hyperbolic-sine map on narrow edges and
+  Gauss–Legendre orders 24, 32, 40, 48 and 64 followed by bisection.
+  Refinement stops after at most 64 updates or at the integration
+  budget. The componentwise rule covers other regular geometries.
+- **Separated poles.** Longitude moments are analytic. A
+  double-exponential product rule integrates the radial and polar
+  variables when the pole is separated from the source.
+- **Material boundaries.** The open upper radial face uses an exterior
+  one-sided Richardson limit. The lower face, lateral faces, edges and
+  corners have no prescribed value and are rejected. Strict interior
+  points include the Poisson contribution.
 
-The production kernel uses third-order multivariate Taylor jets for Cartesian derivatives. Rationalized radial differences, endpoint branches, `log1p` and local source-parameter expansions reduce cancellation. Opposite boundaries are paired before accumulation, with compensated summation. The local basis is fixed while differentiating.
+The default direct C++ requests are `atol = 1e-12` and `rtol = 1e-10`.
+For a component estimate `I`, convergence requires the estimated error
+to be at most `max(atol, max(rtol, 500 ε) |I|, 50 ε A)`, with binary64
+machine epsilon `ε` and an absolute contribution scale `A`. Near a zero,
+the absolute error can be more informative than the relative error.
+See [API and units](API.md) for diagnostic fields.
 
-Quadrature splits at an analytical closest-angular-projection candidate on the relevant boundary line. Cosine/sine maps cluster nodes near that projection. Adaptive GK21 is selected for narrow nearby kernels; GK15 is used otherwise. Each transformed piece is capped at 10,000 evaluations and 500 intervals, subject to any lower caller cap. Relative tolerance has a binary64 floor of `500*epsilon`; a kernel-magnitude roundoff floor also enters acceptance. Requesting `1e-16` does not establish 16-digit accuracy.
+## Continuous gridded-shell TLI-MMSI
 
-## Boundary and pole handling
+The shell array API selects the solver once per input. The manuscript
+shell experiments require a supported continuous grid. Source top
+offset, thickness and material are bilinear in longitude and sine of
+latitude between grid centres. The outer half-cell strips use the
+nearest sample. Magnetization is first rotated to Earth-fixed Cartesian
+coordinates. All three regions use this same interpolant.
 
-- Strict exterior and strict interior points use the combined reduced representation, including the Poisson contribution in matter.
-- On the open upper radial face, the implementation returns an exterior one-sided Richardson-extrapolated value. This is a separate numerical operation.
-- On the lower radial material face and latitude/longitude faces, edges or corners, ordinary evaluation rejects an undefined boundary convention.
-- At exact poles, if the observation is radially or angularly separated from the source, a special Cartesian calculation analytically integrates longitude and applies a double-exponential product rule in the other two variables. This branch precedes material-boundary classification. Other pole cases follow the remaining ordinary logic.
+For regional observations, let `Nᵢ` extend 1° on each side of point
+`i` in both angles. Let `U` be the smallest rectangle enclosing the
+near patches in its tile.
 
-These distinctions matter for high derivatives. A finite quadrature value at a material discontinuity is not sufficient to define the intended one-sided tensor. Symmetry/trace identities also do not independently validate every component.
+| Region | Evaluation |
+| --- | --- |
+| Near patch `Nᵢ` | Split at interpolation knots. Correct the mean interfaces and material using slopes, variances and covariances. Evaluate weighted line integrals and extrapolate four subdivision levels. |
+| Band inside `U` outside `Nᵢ` | Use angular Gauss quadrature and shared radial moments on intervals with half-width at most one eighth of the midpoint distance. |
+| Shell outside `U` | Integrate the coefficients of four local solid-harmonic expansions by source quadrature. Differentiate the regular harmonics in Cartesian coordinates. |
 
-## Gridded-shell TLI-MMSI
+Gravity tiles hold up to 7 × 7 observations and magnetic tiles up to
+11 × 11. Up to 3 × 3 tiles share the outer two expansions. Full runs
+require source derivatives through order three. Gravity `Vz` needs
+order one and magnetic vector or axis output needs order two.
 
-The shell algorithm reconstructs upper/lower radii and material properties on a regular spherical grid. It uses three numerical regions around each observation direction:
+At the default resolution, gravity repeats the near calculation on a
+finer tile if a tested component's separate near or remaining peak
+exceeds 128 times its combined peak. The full run checks the ten third
+derivatives and the dedicated run checks `Vz`. These runs can refine
+different tiles. Steep magnetic interfaces trigger extra subdivision.
 
-1. `H0`, one observation-centred source-grid cell, receives high-accuracy TLI.
-2. `H1\H0`, extending at least one degree on each side, aggregates shared oriented boundaries, then integrates interpolation panels with GL2/GL4 and clustered GL10 near the projection.
-3. Four far rectangles outside `H1` use adaptive two-dimensional radially reduced surface kernels. The embedded rule operates on 14×14 node arrays, with an evaluation-budget parameter of 500 per rectangle and component.
+For a **uniform 1° shell**, each tile has a single observation and the
+band vanishes. One constant-tesseroid TLI calculation covers the near
+patch, including the material term when appropriate. The two inner
+expansions are centred at the observation and need only the requested
+derivative order. Analytic shell values serve as independent checks.
 
-For cells wider than two degrees, the near region reduces to the central TLI cell plus the far calculation. Component masks avoid unnecessary kernels for Vz-only gravity and magnetic-vector-only calculations. The far evaluator internally obtains `Integral2Info` but the public shell interface does not propagate those convergence/budget warnings; requested tolerances are therefore not an end-to-end shell error guarantee.
+### Scope and accuracy
 
-The central-cell wrapper floors both absolute and relative requests at `1e-13`, in addition to the standalone floating-point controls. Effective settings thus differ between numerical regions.
+Other production inputs and single-point shell calls use a general
+solver with central-cell TLI, aggregated nearby grid lines and adaptive
+surface quadrature in four outer rectangles. `AbsTol` and `RelTol`
+control adaptive quadrature on this path. The regional continuous
+solver uses resolution levels, quadrature orders and expansion degrees.
+Neither the requested tolerances nor the level number bound the total
+field error.
 
-Shell interpolation and the homogeneous near-cell replacement introduce source-model approximations. The shell output is not the exact response of an arbitrary collection of original independent tesseroids. Compare methods using an explicitly shared source representation before making pointwise accuracy or speed claims.
-
-## Numerical stability and verification
-
-The central-cell scalar kernel forms distances from half angles and radial gaps. It uses local Cartesian direction derivatives, rationalized endpoint differences and joint radial/angular expansions for thin layers with nearly coincident edges. The gridded-shell far field interpolates layer thickness and radial offset directly, integrates radial moments with a centered series and compensates the signed surface quadrature sums. The ordinary all-component API also has a higher-precision near-field path.
-
-The release tests exercise all 20 components at 25 tesseroid geometries and on 10 radial rays. The complete-shell comparison measures the remaining angular quadrature error independently of the radial kernel. The source and package inventories from the original publication candidate describe the October snapshot. The current Slurm packages carry individual SHA-256 manifests. [Formula derivations, numerical comparisons and test data](../Tests/numerical_stability.md)
+Source interpolation, panel approximation, quadrature, expansion
+truncation and round-off can all affect a comparison. Harmonic errors
+can pass every zero-trace check. Compare individual components against
+independent integration of the same source model. The
+[shell guide](../TLI_MMSI/README.md) lists supported grids, orders and
+validation samples.

@@ -8,7 +8,7 @@ authors:
   - family-names: Du
     given-names: Jinsong
 license: MIT
-abstract: "C++17 and MATLAB implementation of gauge-based tesseroid line integration through third-order gravity derivatives, with a hybrid TLI-MMSI shell method."
+abstract: "C++17 and MATLAB implementation of gauge-based tesseroid line integration through third-order gravity derivatives, with continuous TLI-MMSI for gridded mass and magnetization shells."
 keywords:
   - tesseroid
   - gravity

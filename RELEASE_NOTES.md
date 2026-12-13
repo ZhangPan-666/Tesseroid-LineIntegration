@@ -1,11 +1,15 @@
-# 0.1.0-rc.1 — publication candidate
+# Current source on main
 
-This candidate packages homogeneous-tesseroid line integration for potential and Cartesian derivatives through third order, MATLAB serial/OpenMP interfaces, and hybrid TLI-MMSI mass/magnetization shell drivers.
+Use the Git commit hash to identify the code used for a calculation. The [build guide](docs/BUILD.md) lists the available targets and the six local CTest checks.
 
-It adds a CMake build, separate pure-MPI and OpenMP targets, small examples, independent numerical checks, bilingual documentation, API/unit guidance, MIT licensing and reproducibility manifests. Production numerical headers are preserved from the supplied snapshot. The MEX gateway now preserves validation error identifiers.
+## Numerical changes
 
-Local Windows checks passed: the three CTest tests, ordinary serial/OpenMP/two-rank MPI comparisons, shell component-selection comparisons, MATLAB gravity/magnetic interface checks, and archived validation/runtime analysis. Linux/macOS CI is configured but has not yet run. See `docs/VALIDATION.md` for scope and observed errors.
+- The homogeneous-tesseroid implementation evaluates the one-dimensional boundary formulation with stable distance expressions, shared near-field quadrature nodes and component selection. MATLAB and file drivers can request an individual component or the vector.
+- For supported gridded shells, TLI-MMSI uses weighted boundary integration near the observation, radial moments in the transition band and local solid-harmonic expansions in the far field. The uniform-shell validation uses the constant-source specialization.
+- Dedicated gravity Vz and magnetic vector or single-axis paths restrict the derivative calculations to the requested quantities. See [TLI-MMSI](TLI_MMSI/README.md) for the applicable geometries and input conventions.
 
-Attach both source and data ZIPs plus `SHA256SUMS.txt`. The data attachment restores archived outputs when extracted into the source root. It excludes external global source models and map assets. Historical full-grid arrays are not relabelled as fresh calculations of this candidate; exact source-version correspondence and some external reproduction dependencies remain unresolved.
+## Experiments and data
 
-The associated manuscript is by Pan Zhang and Jinsong Du, “An exact line-integral formulation for evaluating tesseroid potentials and their derivatives through third order.” The public repository is https://github.com/ZhangPan-666/Tesseroid-LineIntegration; add the final manuscript/software DOI and archive identifier when assigned.
+[Works_Zhangetal2026](Works_Zhangetal2026/) contains local dimensional-reduction, polar and trace validations. Test2 and RunTimeTest1–3 each have a standalone C++ source, a checksum manifest and a Slurm script that runs from its upload directory. A separate monitor reports overall progress without MPI messages.
+
+[ESM 1](supplementary/ESM_1.pdf) presents figures and statistical summaries. [ESM 2](supplementary/ESM_2.pdf) describes the derivations and numerical implementation. The repository includes code and compact experiment summaries. The [data manifest](docs/DATA_MANIFEST.csv) identifies separately stored inputs and raw results. Reproducing the full experiments requires those inputs or their documented generators.

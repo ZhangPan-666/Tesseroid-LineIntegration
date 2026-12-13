@@ -1,0 +1,4 @@
+test,spacing_deg,mode,status,points,ranks,program_seconds,wall_seconds,job_id,input,output,sha256,log,error
+6,1,all20,OK,64800,1800,15.683433,19.193,11825,MSIG_Shell_1km.ForPar,Results_Shell/ShellDirect_1km.dat,0e663e5f1a1efa0ff6b835e69c6dfb581cc01b3bca81cc2c84293e5df574550d,Results_Shell/logs/11825/T6_1_all20.log,
+7,1,all20,OK,64800,1800,15.826272,18.985,11825,MSIG_Shell_-31km.ForPar,Results_Shell/ShellDirect_-31km.dat,71129551c1126f2fbdfda4894898f67f46c67a7fd075cdec3395debe3186cb41,Results_Shell/logs/11825/T7_1_all20.log,
+8,1,all20,OK,64800,1800,15.510764,19.159,11825,MSIG_Shell_-15km.ForPar,Results_Shell/ShellDirect_-15km.dat,8b749a6fe181eda65a4a24b0bb639eb9517389daf74329e54af0281e18a2b40e,Results_Shell/logs/11825/T8_1_all20.log,

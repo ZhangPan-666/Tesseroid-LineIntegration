@@ -28,7 +28,7 @@ end
 end
 
 function out = pairedKernel(p,point,kind,t)
-    [~,r,n] = observationJet(point);
+    [r,n] = observationJet(point);
     if strcmp(kind,'latitude')
         width = p.lat2-p.lat1;
         [um,tm] = sourceGeometry('latitude',p.lat1,t);
@@ -52,7 +52,7 @@ function out = pairedKernel(p,point,kind,t)
     out = jetDerivatives(jet);
 end
 
-function [x,r,n] = observationJet(p)
+function [r,n] = observationJet(p)
     er = radial(p.lat,p.lon);
     ex = north(p.lat,p.lon);
     ey = east(p.lon);

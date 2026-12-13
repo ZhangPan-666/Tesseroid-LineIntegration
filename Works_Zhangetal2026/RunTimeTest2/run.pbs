@@ -6,17 +6,19 @@
 #SBATCH --ntasks-per-node=45
 #SBATCH --cpus-per-task=1
 #SBATCH --time=3-00:00:00
-#SBATCH --chdir=/home/jxzhang2024/TLI
-#SBATCH --output=/home/jxzhang2024/TLI/TLI_RuntimeTest2.out
-#SBATCH --error=/home/jxzhang2024/TLI/TLI_RuntimeTest2.err
+#SBATCH --output=TLI_RuntimeTest2.out
+#SBATCH --error=TLI_RuntimeTest2.err
 #SBATCH --open-mode=truncate
 
 set -euo pipefail
 export LC_ALL=C MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PROFILE=${PROFILE:-intel} SLURM_MPI_TYPE=${SLURM_MPI_TYPE:-pmi2}
 
+flags=(-O2 -std=c++17)
 case "$PROFILE" in
     intel)
+        compiler=mpiicpc
+        flags+=(-fp-model strict -no-ftz)
         if ! command -v mpiicpc >/dev/null; then
             set +u
             source /opt/intel/bin/compilervars.sh intel64
@@ -24,36 +26,52 @@ case "$PROFILE" in
         fi
         ;;
     intel-llvm)
+        compiler=mpiicpx
+        flags+=(-fp-model=precise -ffp-contract=off)
         if ! command -v mpiicpx >/dev/null; then
             set +u
             source /opt/intel/oneapi/setvars.sh
             set -u
         fi
         ;;
-    gnu) ;;
+    gnu)
+        compiler=mpicxx
+        flags+=(-fno-fast-math -ffp-contract=off)
+        ;;
     *) echo "Invalid PROFILE: $PROFILE" >&2; exit 2 ;;
 esac
 
+if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo; then
+    flags+=(-march=core-avx2)
+fi
+program=RunTimeTest2
 root=$PWD
 ranks=${SLURM_NTASKS:?Missing Slurm task allocation}
 job_id=${SLURM_JOB_ID:?Missing Slurm job ID}
 results=Results_RT2
 spacings=(10 5 2 1 0.5 0.25 0.1 0.05)
-if (( $# )); then
-    [[ $# == 1 && $1 == compare ]] || { echo 'Usage: sbatch run.pbs [compare]' >&2; exit 2; }
+if [[ $* == compare ]]; then
     results=Results_RT2_compare
     spacings=(0.1 0.05)
+elif [[ $* == check ]]; then
+    results=Results_RT2_check
+elif (( $# )); then
+    echo 'Usage: sbatch run.pbs [compare|check]' >&2
+    exit 2
 fi
 manifest=Cluster_RT2.sha256
 state="$results/.state"
 bin="$root/$results/.bin"
 job_log="$results/logs/$job_id"
-launcher=(srun "--mpi=$SLURM_MPI_TYPE" "--ntasks=$ranks" --cpus-per-task=1 --cpu-bind=cores --kill-on-bad-exit=1)
+nodes=${SLURM_JOB_NUM_NODES:?Missing Slurm node count}
+export TLI_PPN=$((ranks/nodes))
+launcher=(srun "--mpi=$SLURM_MPI_TYPE" -N "$nodes" -n "$ranks" --ntasks-per-node="$TLI_PPN"
+          --distribution=block --cpus-per-task=1 --cpu-bind=cores --kill-on-bad-exit=1)
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
 cluster_case() {
-    printf 'T%s_%s_%s|%s|%s|%s|%s|%s|%s|%s\n' "$1" "${2:-1km}" "$3" "$@"
+    printf 'T%s_%s_%s|%s|%s|%s|%s|%s|%s\n' "$1" "${2:-1km}" "$3" "$@"
 }
 
 write_summaries() {
@@ -90,8 +108,8 @@ write_summaries() {
 }
 
 run_case() {
-    local key test spacing mode program points input output
-    IFS='|' read -r key test spacing mode program points input output <<< "$1"
+    local key test spacing mode points input output
+    IFS='|' read -r key test spacing mode points input output <<< "$1"
     local logfile="$job_log/$key.log"
     local target="$results/$output" status=FAILED reason= program_seconds= checksum=
     local model="$root/$input" scratch start elapsed wall temporary launch_status
@@ -101,8 +119,10 @@ run_case() {
 
     ln -s -- "$model" "$scratch/MSIG.ForPar"
 
-    if (cd -- "$scratch" && "${launcher[@]}" "$bin/$program") 2>&1 | tee "$logfile"; then
-        if program_seconds=$("$bin/validate_output" "$mode" "$points" "$scratch/ResultG.dat" "$model" "$logfile" 2>> "$logfile"); then
+    (cd -- "$scratch" && exec "$bin/$program" --watch "$nodes" "$ranks" "$points") &
+    local watcher=$!
+    if (cd -- "$scratch" && TLI_PROGRESS_KEY="${scratch##*/}" "${launcher[@]}" "$bin/$program" "$mode") 2>&1 | tee "$logfile"; then
+        if program_seconds=$("$bin/$program" --validate "$mode" "$points" "$scratch/ResultG.dat" "$model" "$logfile" 2>> "$logfile"); then
             if checksum=$(sha256sum -- "$scratch/ResultG.dat") && mv -f -- "$scratch/ResultG.dat" "$target"; then
                 checksum=${checksum%% *}
                 status=OK
@@ -121,6 +141,8 @@ run_case() {
         fi
     fi
 
+    kill -TERM "$watcher" 2>/dev/null || true
+    wait "$watcher" || log "WARNING $key | progress incomplete, see srun and result checks"
     elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
     printf -v wall '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
     if [[ $status == OK ]]; then
@@ -141,13 +163,19 @@ run_case() {
 mkdir -p -- "$state" "$job_log"
 exec 9> "$results/.lock"
 flock -n 9 || { echo 'A job already owns this result directory.' >&2; exit 1; }
+if [[ $results == Results_RT2_check ]]; then
+    awk -v file="$program.cpp" '$2 == file || $2 == "run.pbs"' "$manifest" | sha256sum --check --strict --quiet -
+    "$compiler" "${flags[@]}" "$program.cpp" -o "$job_log/$program"
+    "${launcher[@]}" "$job_log/$program" --check "$ranks"
+    exit 0
+fi
 sha256sum --check --strict --quiet "$manifest"
-compiler=$(make --no-print-directory -s "PROFILE=$PROFILE" compiler)
+compiler_version=$("$compiler" --version)
 signature=$(sha256sum "$manifest")
 {
     printf 'package_sha256=%s\nranks=%s\nnodes=%s\ntasks_per_node=%s\nthreads_per_rank=1\ncpu_bind=cores\nprofile=%s\nmpi=%s\n' \
         "${signature%% *}" "$ranks" "${SLURM_JOB_NUM_NODES:-}" "${SLURM_TASKS_PER_NODE:-}" "$PROFILE" "$SLURM_MPI_TYPE"
-    printf 'compiler=\n%s\n' "$compiler"
+    printf 'compiler=\n%s\nflags=%s\n' "$compiler_version" "${flags[*]}"
 } > "$job_log/RunConfig.txt"
 if ! cmp -s -- "$job_log/RunConfig.txt" "$results/RunConfig.txt"; then
     for record in "$state"/*.csv; do
@@ -161,19 +189,19 @@ if ! cmp -s -- "$job_log/RunConfig.txt" "$results/RunConfig.txt"; then
 fi
 printf 'job_id=%s\nnode_list=%s\nstarted_utc=%s\n' \
     "$job_id" "${SLURM_JOB_NODELIST:-}" "$(date -u +%FT%TZ)" > "$job_log/Job.txt"
-log "MPI $ranks ranks | srun --mpi=$SLURM_MPI_TYPE --cpu-bind=cores | rank 0 local progress"
+log "MPI $ranks ranks | srun --mpi=$SLURM_MPI_TYPE --cpu-bind=cores | global progress | $nodes nodes | $TLI_PPN ranks per node"
 {
     for spacing in "${spacings[@]}"; do
         model="MSIG_${spacing}.ForPar"
-        cluster_case 13 "$spacing" all20 Work1_MassShellIntegrationMPI 241001 "$model" "Results20G_${spacing}Degree.dat"
+        cluster_case 13 "$spacing" all20 241001 "$model" "Results20G_${spacing}Degree.dat"
         if [[ $results == Results_RT2_compare ]]; then continue; fi
-        cluster_case 13 "$spacing" vz Work2_MassShellIntegrationVzMPI 241001 "$model" "ResultsVz_${spacing}Degree.dat"
+        cluster_case 13 "$spacing" vz 241001 "$model" "ResultsVz_${spacing}Degree.dat"
     done
 } > "$job_log/Plan.txt"
 
 records=() pending=()
 while IFS= read -r entry; do
-    IFS='|' read -r key test spacing mode program points input output <<< "$entry"
+    IFS='|' read -r key test spacing mode points input output <<< "$entry"
     record="$state/$key.csv"
     records+=("$record")
     if [[ -f $record ]]; then
@@ -190,11 +218,12 @@ done < "$job_log/Plan.txt"
 
 write_summaries
 if (( ${#pending[@]} )); then
-    if ! make --no-print-directory -B "PROFILE=$PROFILE" "BIN=$results/.bin" > "$job_log/build.log" 2>&1; then
+    mkdir -p -- "$bin"
+    if ! "$compiler" "${flags[@]}" "$program.cpp" -o "$bin/$program" > "$job_log/build.log" 2>&1; then
         cat -- "$job_log/build.log" >&2
         exit 1
     fi
-    sha256sum -- "$bin"/* > "$job_log/Executables.sha256"
+    sha256sum -- "$bin/$program" > "$job_log/Executables.sha256"
 fi
 
 failures=0

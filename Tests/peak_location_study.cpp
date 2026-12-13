@@ -83,7 +83,7 @@ static PeakSummary summarize(const F& f,const std::vector<double>& x) {
 static double angular_distance(const Point& p,double lat,double lon) {
     const double c=std::sin(p.lat)*std::sin(lat)+
         std::cos(p.lat)*std::cos(lat)*std::cos(lon-p.lon);
-    return std::acos(std::clamp(c,-1.0,1.0));
+    return std::acos(std::min(std::max(c,-1.0),1.0));
 }
 
 int main(int argc,char** argv) {

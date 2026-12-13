@@ -1,5 +1,5 @@
 #include "_TLI_forward_file.h"
 
-int main() {
-    return Tesseroid::forward_file::magnetic(Tesseroid::Tesseroid_MagneticEstimate);
+int main(int argc, char** argv) {
+    return Tesseroid::forward_file::run<10>(argc, argv, Tesseroid::work_detail::Execution::Serial);
 }

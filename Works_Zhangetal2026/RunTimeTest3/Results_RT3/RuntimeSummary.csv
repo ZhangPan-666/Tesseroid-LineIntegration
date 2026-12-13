@@ -1,0 +1,3 @@
+test,spacing_deg,mode,status,points,ranks,program_seconds,wall_seconds,job_id,input,output,sha256,log,error
+14,0.25,all10,OK,241001,1800,96.801185,101.598,11824,MSIM.ForPar,Results_RT3/ResultM.dat,f09868f9a1d2352be8b13371ee19b3f6574525c8d723ea3221cd75d5eda16782,Results_RT3/logs/11824/T14_0.25_all10.log,
+14,0.25,vector,OK,241001,1800,44.778726,48.248,11824,MSIM.ForPar,Results_RT3/ResultVectorM.dat,894630ce5334f1e89228df38d3827ca87b78be0326dfd016f38879b3634f7ded,Results_RT3/logs/11824/T14_0.25_vector.log,

@@ -2,7 +2,6 @@
 
 #include "_integral.h"
 #include "_TLI_integralkernel.h"
-#include "_TLI_near_field.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,9 +12,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef TLI_ENABLE_MPI
-#include <mpi.h>
-#endif
 
 namespace Tesseroid {
 
@@ -160,18 +156,26 @@ inline std::vector<PolarDENode> polar_de_nodes(double step){
 }
 
 // [1,cos,sin,cos^2,cos*sin,sin^2,cos^3,cos^2*sin,cos*sin^2,sin^3]
-inline std::array<double,10> polar_longitude_moments(double a,double b){
+constexpr unsigned polar_axial=1u|(1u<<3)|(1u<<9)|(1u<<19);
+inline std::array<double,10> polar_longitude_moments(double a,double b,unsigned mask){
     const double width=b-a,half=0.5*width,mid=a+half;
+    if(!(mask&~polar_axial)) return {{width}};
     if(width==2.0*PI) return {{width,0,0,PI,0,PI,0,0,0,0}};
     const double sm=std::sin(mid),cm=std::cos(mid),sh=std::sin(half);
+    if(mask<(1u<<4)) return {{width,2*sh*cm,2*sh*sm}};
     const double w2=width*width;
     const double s2=half*(width<0.125 ? w2*(1.0/6.0+w2*(-1.0/120.0+
         w2*(1.0/5040.0+w2*(-1.0/362880.0+w2/39916800.0)))) : 1.0-sinc(width));
-    const double c2=width-s2,cs2=(2.0/3.0)*sh*sh*sh,c3=2.0*sh-cs2;
-    return {{width,2*sh*cm,2*sh*sm,cm*cm*c2+sm*sm*s2,sm*cm*(c2-s2),
-             sm*sm*c2+cm*cm*s2,cm*(cm*cm*c3+3*sm*sm*cs2),
-             sm*(cm*cm*c3+(sm*sm-2*cm*cm)*cs2),
-             cm*(sm*sm*c3+(cm*cm-2*sm*sm)*cs2),sm*(sm*sm*c3+3*cm*cm*cs2)}};
+    const double c2=width-s2;
+    std::array<double,10> m{{width,2*sh*cm,2*sh*sm,cm*cm*c2+sm*sm*s2,sm*cm*(c2-s2),sm*sm*c2+cm*cm*s2}};
+    if(mask>=(1u<<10)){
+        const double cs2=(2.0/3.0)*sh*sh*sh,c3=2.0*sh-cs2;
+        if(mask&(1u<<10)) m[6]=cm*(cm*cm*c3+3*sm*sm*cs2);
+        if(mask&(1u<<11)) m[7]=sm*(cm*cm*c3+(sm*sm-2*cm*cm)*cs2);
+        if(mask&(1u<<13)) m[8]=cm*(sm*sm*c3+(cm*cm-2*sm*sm)*cs2);
+        if(mask&(1u<<16)) m[9]=sm*(sm*sm*c3+3*cm*cm*cs2);
+    }
+    return m;
 }
 
 inline bool polar_cartesian_applicable(const Prism& prism,const Point& point){
@@ -185,15 +189,16 @@ inline bool polar_cartesian_applicable(const Prism& prism,const Point& point){
 }
 
 inline Components polar_cartesian_level(const Prism& prism,const Point& point,
-                                        double step,Components* absolute,
-                                        std::size_t* evaluations){
+                                        const std::array<double,10>& moments,
+                                        const std::vector<PolarDENode>& nodes,unsigned mask,
+                                        Components& magnitude,std::size_t& evaluations){
     const bool north=point.lat>=0.0;
     const double pole_sign=north?1.0:-1.0;
     const double theta_min=north?0.5*PI-prism.lat2:prism.lat1+0.5*PI;
     const double theta_max=north?0.5*PI-prism.lat1:prism.lat2+0.5*PI;
-    const auto moments=polar_longitude_moments(prism.lon1,prism.lon2);
-    const auto nodes=polar_de_nodes(step);
-    Components total{},correction{},magnitude{};
+    const bool transverse=(mask&~polar_axial)!=0;
+    Components total{},correction{};
+    magnitude={};
 
     // Split at the observation radius to resolve the interior radial ridge.
     std::array<std::pair<double,double>,2> radial_panels{{
@@ -209,7 +214,7 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
       const double radial_a=radial_panels[panel_index].first;
       const double radial_b=radial_panels[panel_index].second;
       const double radial_width=radial_b-radial_a;
-      for(const auto& radial_node:nodes)for(const auto& angular_node:nodes){
+      for(const auto& radial_node:nodes){
         const double rho=radial_a+radial_width*radial_node.x;
         const double radial_delta=radial_node.x<=0.5
             ? std::fma(-radial_width,radial_node.x,point.r-radial_a)
@@ -218,86 +223,76 @@ inline Components polar_cartesian_level(const Prism& prism,const Point& point,
         const double root=std::sqrt(point.r*rho);
         const double b_min=2.0*root*std::sin(0.5*theta_min);
         const double b_max=2.0*root*std::sin(0.5*theta_max);
-        double b=0.0;
-        double angular_jacobian=0.0;
-        if(radial_gap==0.0){
-            // Rounded zero radial gaps use the direct b map.
-            b=b_min+(b_max-b_min)*angular_node.x;
-            angular_jacobian=(b_max-b_min)*angular_node.w;
-        }else{
-            const double s_min=std::asinh(b_min/radial_gap);
-            const double s_max=std::asinh(b_max/radial_gap);
-            const double source_parameter=
-                s_min+(s_max-s_min)*angular_node.x;
-            b=radial_gap*std::sinh(source_parameter);
-            angular_jacobian=radial_gap*std::cosh(source_parameter)*
-                (s_max-s_min)*angular_node.w;
-        }
-        const double half_sine=b/(2.0*root);
-        const double half_cosine=std::sqrt(
-            std::max(0.0,(1.0-half_sine)*(1.0+half_sine)));
-        const double transverse=b*std::sqrt(rho/point.r)*half_cosine;
-        const double qx_scale=pole_sign*transverse;
-        const double qy_scale=-transverse;
-        const double qz=radial_delta+b*b/(2.0*point.r);
-        const double distance2=radial_delta*radial_delta+b*b;
-        const double inverse=1.0/std::sqrt(distance2);
-        const double inverse3=inverse/distance2;
-        const double inverse5=inverse3/distance2;
-        const double inverse7=inverse5/distance2;
-        const double jacobian=(rho*b/point.r)*
-            radial_width*radial_node.w*
-            angular_jacobian;
+        const double s_min=radial_gap==0.0?0.0:std::asinh(b_min/radial_gap);
+        const double span=radial_gap==0.0?b_max-b_min:std::asinh(b_max/radial_gap)-s_min;
+        const double ratio=transverse?std::sqrt(rho/point.r):0.0;
+        for(const auto& angular_node:nodes){
+            double b,angular_jacobian;
+            if(radial_gap==0.0){
+                b=b_min+span*angular_node.x;
+                angular_jacobian=span*angular_node.w;
+            }else{
+                const double parameter=s_min+span*angular_node.x;
+                b=radial_gap*std::sinh(parameter);
+                angular_jacobian=radial_gap*std::cosh(parameter)*span*angular_node.w;
+            }
+            double qx_scale=0.0,qy_scale=0.0;
+            if(transverse){
+                const double h=b/(2.0*root);
+                const double offset=b*ratio*std::sqrt(std::max(0.0,(1.0-h)*(1.0+h)));
+                qx_scale=pole_sign*offset;
+                qy_scale=-offset;
+            }
+            const double qz=radial_delta+b*b/(2.0*point.r);
+            const double distance2=radial_delta*radial_delta+b*b;
+            const double inverse=1.0/std::sqrt(distance2);
+            const double inverse3=mask>1u?inverse/distance2:0.0;
+            const double inverse5=mask>=(1u<<4)?inverse3/distance2:0.0;
+            const double inverse7=mask>=(1u<<10)?inverse5/distance2:0.0;
+            const double jacobian=(rho*b/point.r)*
+                radial_width*radial_node.w*
+                angular_jacobian;
 
-        Components value{};
-        value[0]=moments[0]*inverse;
-        value[1]=-qx_scale*moments[1]*inverse3;
-        value[2]=-qy_scale*moments[2]*inverse3;
-        value[3]=-qz*moments[0]*inverse3;
-        value[4]=3.0*qx_scale*qx_scale*moments[3]*inverse5-
-                 moments[0]*inverse3;
-        value[5]=3.0*qx_scale*qy_scale*moments[4]*inverse5;
-        value[6]=3.0*qx_scale*qz*moments[1]*inverse5;
-        value[7]=3.0*qy_scale*qy_scale*moments[5]*inverse5-
-                 moments[0]*inverse3;
-        value[8]=3.0*qy_scale*qz*moments[2]*inverse5;
-        value[9]=(3.0*qz*qz*inverse5-inverse3)*moments[0];
-        value[10]=9.0*qx_scale*moments[1]*inverse5-
-                  15.0*qx_scale*qx_scale*qx_scale*moments[6]*inverse7;
-        value[11]=3.0*qy_scale*moments[2]*inverse5-
-                  15.0*qx_scale*qx_scale*qy_scale*moments[7]*inverse7;
-        value[12]=3.0*qz*moments[0]*inverse5-
-                  15.0*qx_scale*qx_scale*qz*moments[3]*inverse7;
-        value[13]=3.0*qx_scale*moments[1]*inverse5-
-                  15.0*qx_scale*qy_scale*qy_scale*moments[8]*inverse7;
-        value[14]=-15.0*qx_scale*qy_scale*qz*moments[4]*inverse7;
-        value[15]=3.0*qx_scale*moments[1]*inverse5-
-                  15.0*qx_scale*qz*qz*moments[1]*inverse7;
-        value[16]=9.0*qy_scale*moments[2]*inverse5-
-                  15.0*qy_scale*qy_scale*qy_scale*moments[9]*inverse7;
-        value[17]=3.0*qz*moments[0]*inverse5-
-                  15.0*qy_scale*qy_scale*qz*moments[5]*inverse7;
-        value[18]=3.0*qy_scale*moments[2]*inverse5-
-                  15.0*qy_scale*qz*qz*moments[2]*inverse7;
-        value[19]=(9.0*qz*inverse5-15.0*qz*qz*qz*inverse7)*moments[0];
-
-        for(std::size_t component_index=0;component_index<20;++component_index){
-            const double term=jacobian*value[component_index];
-            compensated_add(term,total[component_index],correction[component_index]);
-            magnitude[component_index]+=std::abs(term);
+            auto add=[&](std::size_t k,double value){
+                const double term=jacobian*value;
+                compensated_add(term,total[k],correction[k]);
+                magnitude[k]+=std::abs(term);
+            };
+            if(mask&(1u<<0)) add(0,moments[0]*inverse);
+            if(mask&(1u<<1)) add(1,-qx_scale*moments[1]*inverse3);
+            if(mask&(1u<<2)) add(2,-qy_scale*moments[2]*inverse3);
+            if(mask&(1u<<3)) add(3,-qz*moments[0]*inverse3);
+            if(mask>=(1u<<4)){
+                if(mask&(1u<<4)) add(4,3.0*qx_scale*qx_scale*moments[3]*inverse5-moments[0]*inverse3);
+                if(mask&(1u<<5)) add(5,3.0*qx_scale*qy_scale*moments[4]*inverse5);
+                if(mask&(1u<<6)) add(6,3.0*qx_scale*qz*moments[1]*inverse5);
+                if(mask&(1u<<7)) add(7,3.0*qy_scale*qy_scale*moments[5]*inverse5-moments[0]*inverse3);
+                if(mask&(1u<<8)) add(8,3.0*qy_scale*qz*moments[2]*inverse5);
+                if(mask&(1u<<9)) add(9,(3.0*qz*qz*inverse5-inverse3)*moments[0]);
+            }
+            if(mask>=(1u<<10)){
+                if(mask&(1u<<10)) add(10,9.0*qx_scale*moments[1]*inverse5-15.0*qx_scale*qx_scale*qx_scale*moments[6]*inverse7);
+                if(mask&(1u<<11)) add(11,3.0*qy_scale*moments[2]*inverse5-15.0*qx_scale*qx_scale*qy_scale*moments[7]*inverse7);
+                if(mask&(1u<<12)) add(12,3.0*qz*moments[0]*inverse5-15.0*qx_scale*qx_scale*qz*moments[3]*inverse7);
+                if(mask&(1u<<13)) add(13,3.0*qx_scale*moments[1]*inverse5-15.0*qx_scale*qy_scale*qy_scale*moments[8]*inverse7);
+                if(mask&(1u<<14)) add(14,-15.0*qx_scale*qy_scale*qz*moments[4]*inverse7);
+                if(mask&(1u<<15)) add(15,3.0*qx_scale*moments[1]*inverse5-15.0*qx_scale*qz*qz*moments[1]*inverse7);
+                if(mask&(1u<<16)) add(16,9.0*qy_scale*moments[2]*inverse5-15.0*qy_scale*qy_scale*qy_scale*moments[9]*inverse7);
+                if(mask&(1u<<17)) add(17,3.0*qz*moments[0]*inverse5-15.0*qy_scale*qy_scale*qz*moments[5]*inverse7);
+                if(mask&(1u<<18)) add(18,3.0*qy_scale*moments[2]*inverse5-15.0*qy_scale*qz*qz*moments[2]*inverse7);
+                if(mask&(1u<<19)) add(19,(9.0*qz*inverse5-15.0*qz*qz*qz*inverse7)*moments[0]);
+            }
         }
       }
     }
-    if(absolute)*absolute=magnitude;
-    if(evaluations)*evaluations+=
-        radial_panel_count*nodes.size()*nodes.size();
+    evaluations+=radial_panel_count*nodes.size()*nodes.size();
     for(std::size_t component_index=0;component_index<20;++component_index)
-        total[component_index]+=correction[component_index];
+        if(mask&(1u<<component_index)) total[component_index]+=correction[component_index];
     return total;
 }
 
 inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
-    const Prism& prism,const Point& point,const EstimateOptions& options){
+    const Prism& prism,const Point& point,const EstimateOptions& options,unsigned mask=(1u<<20)-1u){
     const auto start=std::chrono::steady_clock::now();
     Components previous{},previous_difference{},coarse_difference{};
     Components current{},absolute{};
@@ -311,25 +306,29 @@ inline std::vector<EstimateInfo> polar_cartesian_estimate_all(
         ? point.r-prism.r2:prism.r1-point.r;
     const std::size_t step_count=
         touches_observation_pole&&radial_gap/point.r<1.0e-6?5:4;
+    const auto moments=polar_longitude_moments(prism.lon1,prism.lon2,mask);
+    std::size_t interval_count=0;
     for(std::size_t step_index=0;step_index<step_count;++step_index){
-        current=polar_cartesian_level(prism,point,steps[step_index],&absolute,&evaluations);
+        const auto nodes=polar_de_nodes(steps[step_index]);
+        interval_count=nodes.size();
+        current=polar_cartesian_level(prism,point,moments,nodes,mask,absolute,evaluations);
         if(step_index>0){
             coarse_difference=previous_difference;
             for(std::size_t k=0;k<current.size();++k)
-                previous_difference[k]=std::abs(current[k]-previous[k]);
+                if(mask&(1u<<k)) previous_difference[k]=std::abs(current[k]-previous[k]);
         }
         previous=current;
     }
 
     const double scale=options.gravitational_constant*prism.density;
     const double scale_abs=std::abs(scale);
-    const std::size_t interval_count=polar_de_nodes(steps[step_count-1]).size();
     std::vector<EstimateInfo> result(20);
     const double milliseconds=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
     for(std::size_t k=0;k<20;++k){
         auto& item=result[k];
         item.component=static_cast<Component>(k);
+        if(!(mask&(1u<<k))) continue;
         item.value=scale*current[k];
         const double fine_difference=previous_difference[k];
         const double preceding_difference=coarse_difference[k];
@@ -365,8 +364,9 @@ inline double estimate(Component component_id, const Prism& prism,
     const auto start=std::chrono::steady_clock::now();
     detail::validate_geometry(prism,point);
     if(detail::polar_cartesian_applicable(prism,point)){
-        auto polar=detail::polar_cartesian_estimate_all(prism,point,options);
-        EstimateInfo value=polar[static_cast<std::size_t>(component_id)];
+        const auto k=static_cast<std::size_t>(component_id);
+        if(k>=20) throw std::invalid_argument("Invalid component");
+        const auto value=detail::polar_cartesian_estimate_all(prism,point,options,1u<<k)[k];
         if(output)*output=value;
         return value.value;
     }
@@ -424,8 +424,8 @@ inline double estimate(Component component_id, const Prism& prism,
     const bool at_pole=std::abs(std::cos(point.lat))<=64.0*std::numeric_limits<double>::epsilon();
     const double effective_lon=at_pole?0.0:point.lon;
     const std::size_t component_index=static_cast<std::size_t>(component_id);
-    const bool symmetry_odd=component_index<detail::jet_exponent.size()&&
-        detail::jet_exponent[component_index].y%2!=0;
+    const bool symmetry_odd=(component_index==2||component_index==5||component_index==8||
+        component_index==11||component_index==14||component_index==16||component_index==18);
     const bool exact_zero=symmetry_odd && effective_lon-prism.lon1==prism.lon2-effective_lon;
     if(exact_zero){
         result.value=0.0;result.error=0.0;result.converged=true;
@@ -541,342 +541,5 @@ inline double estimate(Component component_id, const Prism& prism,
     if(output)*output=result;
     return result.value;
 }
-
-inline double estimate_component_independent(Component component,const Prism& prism,const Point& point,
-                                             const EstimateOptions& options,EstimateInfo* info) {
-    return estimate(component,prism,point,options,info);
-}
-
-inline double estimate(const std::string& name, const Prism& prism,
-                       const Point& point, const EstimateOptions& options={},
-                       EstimateInfo* info=nullptr) {
-    return estimate(component(name),prism,point,options,info);
-}
-
-namespace detail {
-
-inline bool near_field_applicable(const Prism& prism, const Point& point) {
-    const double longitude_span = prism.lon2 - prism.lon1;
-    if (longitude_span > PI || prism.r2 / point.r > 2.0 ||
-        std::abs(std::cos(point.lat)) <= 64.0 * std::numeric_limits<double>::epsilon())
-        return false;
-
-    const double latitude_center = 0.5 * (prism.lat1 + prism.lat2);
-    const double source_size = std::max({prism.lat2 - prism.lat1,
-        longitude_span * std::cos(latitude_center), (prism.r2 - prism.r1) / prism.r2});
-    const double radial_gap = std::max({0.0, prism.r1 - point.r, point.r - prism.r2}) / prism.r2;
-    if (radial_gap > source_size) return false;
-
-    const double longitude_center = 0.5 * (prism.lon1 + prism.lon2);
-    const double nearby_longitude = longitude_center + std::remainder(point.lon - longitude_center, 2.0 * PI);
-    const double angle = angular_separation(point, std::min(std::max(point.lat, prism.lat1), prism.lat2),
-        std::min(std::max(nearby_longitude, prism.lon1), prism.lon2));
-    return std::hypot(radial_gap, angle) <= source_size &&
-        boundary_location(prism, point) == BoundaryLocation::Regular;
-}
-
-inline std::vector<EstimateInfo> estimate_all_in_units(const Prism& input_prism, Point input_point,
-                                                       const EstimateOptions& options, bool degrees) {
-    const double angle_scale = degrees ? PI / 180.0 : 1.0;
-    if (degrees) {
-        input_point.lon = std::remainder(input_point.lon, 360.0);
-        if (input_point.lon >= 180.0) input_point.lon = -180.0;
-    }
-    const double longitude = input_point.lon * angle_scale;
-    const Point point{input_point.lat * angle_scale,
-        degrees ? normalize_longitude(longitude) : longitude, input_point.r};
-    const Prism prism{input_prism.lat1 * angle_scale, input_prism.lat2 * angle_scale,
-        input_prism.lon1 * angle_scale, input_prism.lon2 * angle_scale,
-        input_prism.r1, input_prism.r2, input_prism.density};
-    validate_geometry(prism, point);
-    if (polar_cartesian_applicable(prism, point))
-        return polar_cartesian_estimate_all(prism, point, options);
-
-    std::vector<EstimateInfo> result(20);
-    if (near_field_applicable(prism, point)) {
-        const auto start = std::chrono::steady_clock::now();
-        near_field::Integral integral;
-        if (near_field::evaluate(input_prism, input_point, degrees,
-                options.gravitational_constant, options.integration, integral)) {
-            const double milliseconds = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - start).count();
-            const double epsilon = std::numeric_limits<double>::epsilon();
-            const double relative_tolerance = std::max(options.integration.rtol, 500.0 * epsilon);
-            for (std::size_t k = 0; k < result.size(); ++k) {
-                auto& item = result[k];
-                item.component = static_cast<Component>(k);
-                item.value = static_cast<double>(integral.value.coefficient[k]);
-                item.error = static_cast<double>(integral.error.coefficient[k]);
-                item.absolute = static_cast<double>(integral.absolute.coefficient[k]);
-                item.integral_evaluations = integral.evaluations;
-                item.intervals = integral.intervals;
-                item.milliseconds = milliseconds;
-                const double tolerance = std::max({options.integration.atol,
-                    relative_tolerance * std::abs(item.value), 50.0 * epsilon * item.absolute});
-                item.converged = item.error <= tolerance;
-            }
-            if (std::all_of(result.begin(), result.end(), [](const EstimateInfo& item) {
-                return std::isfinite(item.value) && std::isfinite(item.error) && std::isfinite(item.absolute);
-            })) return result;
-        }
-    }
-    for (std::size_t k = 0; k < result.size(); ++k)
-        estimate(static_cast<Component>(k), prism, point, options, &result[k]);
-    return result;
-}
-
-} // namespace detail
-
-inline std::vector<EstimateInfo> estimate_all(const Prism& prism, const Point& point,
-                                               const EstimateOptions& options = {}) {
-    return detail::estimate_all_in_units(prism, point, options, false);
-}
-
-// Angular coordinates are in degrees.
-inline std::vector<EstimateInfo> estimate_all_degrees(const Prism& prism, const Point& point,
-                                                       const EstimateOptions& options = {}) {
-    return detail::estimate_all_in_units(prism, point, options, true);
-}
-
-// Work1 uses degrees, kilometres, and G=1.
-namespace work_detail {
-
-using OutputPointers = std::array<double*,20>;
-
-inline EstimateOptions options(double atol,double rtol){
-    EstimateOptions value;
-    value.integration.atol=std::max(0.0,atol);
-    value.integration.rtol=std::max(0.0,rtol);
-    value.gravitational_constant=1.0;
-    return value;
-}
-
-inline std::array<double,20> coordinate(
-    int model_count,const double* fai1,const double* fai2,
-    const double* lamda1,const double* lamda2,const double* r1,
-    const double* r2,const double* rho,double latitude,double longitude,
-    double radius,const EstimateOptions& opts){
-    const Point point{latitude,longitude,radius};
-    std::array<double,20> sum{},correction{};
-    for(int j=0;j<model_count;++j){
-        const Prism prism{fai1[j],fai2[j],lamda1[j],lamda2[j],r1[j],r2[j],rho[j]};
-        const auto value=estimate_all_degrees(prism,point,opts);
-        for(std::size_t k=0;k<sum.size();++k)
-            detail::compensated_add(value[k].value,sum[k],correction[k]);
-    }
-    for(std::size_t k=0;k<sum.size();++k)sum[k]+=correction[k];
-    return sum;
-}
-
-inline void store(const std::array<double,20>& value,
-                  const OutputPointers& output,int i){
-    for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
-}
-
-using MagneticOutputPointers = std::array<double*,10>;
-
-inline std::array<double,10> magnetic_coordinate(
-    int model_count,const double* fai1,const double* fai2,
-    const double* lamda1,const double* lamda2,const double* r1,
-    const double* r2,const double* mx,const double* my,const double* mz,
-    double latitude,double longitude,double radius,const EstimateOptions& opts){
-    constexpr double degree=PI/180.0;
-    const Point point{latitude,longitude,radius};
-    const double data_lat=degree*latitude;
-    const double cos_data_lat=std::cos(data_lat);
-    const double sin_data_lat=std::sin(data_lat);
-    std::array<double,10> sum{},correction{};
-    for(int j=0;j<model_count;++j){
-        const Prism prism{fai1[j],fai2[j],lamda1[j],lamda2[j],r1[j],r2[j],1.0};
-        const auto g=estimate_all_degrees(prism,point,opts);
-
-        const double beta=degree*(0.5*(lamda1[j]+lamda2[j])-longitude);
-        const double source_lat=degree*0.5*(fai1[j]+fai2[j]);
-        const double cb=std::cos(beta),sb=std::sin(beta);
-        const double cs=std::cos(source_lat),ss=std::sin(source_lat);
-        const double ml_x=(cb*sin_data_lat*ss+cos_data_lat*cs)*mx[j]+
-            (sb*sin_data_lat)*my[j]-(cb*sin_data_lat*cs-cos_data_lat*ss)*mz[j];
-        const double ml_y=(-sb*ss)*mx[j]+cb*my[j]+sb*cs*mz[j];
-        const double ml_z=-(cb*cos_data_lat*ss-sin_data_lat*cs)*mx[j]-
-            (sb*cos_data_lat)*my[j]+(cb*cos_data_lat*cs+sin_data_lat*ss)*mz[j];
-        auto value=[&](std::size_t k){return g[k].value;};
-
-        const std::array<double,10> contribution{
-            ml_x*value(1)+ml_y*value(2)+ml_z*value(3),
-            ml_x*value(4)+ml_y*value(5)+ml_z*value(6),
-            ml_x*value(5)+ml_y*value(7)+ml_z*value(8),
-            ml_x*value(6)+ml_y*value(8)+ml_z*value(9),
-            ml_x*value(10)+ml_y*value(11)+ml_z*value(12),
-            ml_x*value(11)+ml_y*value(13)+ml_z*value(14),
-            ml_x*value(13)+ml_y*value(16)+ml_z*value(17),
-            ml_x*value(12)+ml_y*value(14)+ml_z*value(15),
-            ml_x*value(14)+ml_y*value(17)+ml_z*value(18),
-            ml_x*value(15)+ml_y*value(18)+ml_z*value(19)};
-        for(std::size_t k=0;k<sum.size();++k)
-            detail::compensated_add(contribution[k],sum[k],correction[k]);
-    }
-    for(std::size_t k=0;k<sum.size();++k)sum[k]+=correction[k];
-    return sum;
-}
-
-inline void store(const std::array<double,10>& value,
-                  const MagneticOutputPointers& output,int i){
-    for(std::size_t k=0;k<value.size();++k)output[k][i]=value[k];
-}
-
-} // namespace work_detail
-
-inline void Tesseroid_GravityEstimate(
-    int NumDensityModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* rho,int NumCoordinates,
-    const double* Latitude,const double* Longitude,const double* Radius,
-    double AbsTol,double RelTol,double* V,double* Vx,double* Vy,double* Vz,
-    double* Vxx,double* Vxy,double* Vyy,double* Vzx,double* Vzy,double* Vzz,
-    double* Vxxx,double* Vxxy,double* Vxxz,double* Vxyz,double* Vyyx,
-    double* Vyyy,double* Vyyz,double* Vzzx,double* Vzzy,double* Vzzz){
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    const work_detail::OutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vzx,Vyy,Vzy,Vzz,
-        Vxxx,Vxxy,Vxxz,Vyyx,Vxyz,Vzzx,Vyyy,Vyyz,Vzzy,Vzzz};
-    for(int i=0;i<NumCoordinates;++i){
-        const auto value=work_detail::coordinate(NumDensityModel,Fai1,Fai2,Lamda1,
-            Lamda2,R1,R2,rho,Latitude[i],Longitude[i],Radius[i],opts);
-        work_detail::store(value,output,i);
-    }
-}
-
-inline void Tesseroid_GravityEstimateOpenMP(
-    int NumDensityModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* rho,int NumCoordinates,
-    const double* Latitude,const double* Longitude,const double* Radius,
-    double AbsTol,double RelTol,double* V,double* Vx,double* Vy,double* Vz,
-    double* Vxx,double* Vxy,double* Vyy,double* Vzx,double* Vzy,double* Vzz,
-    double* Vxxx,double* Vxxy,double* Vxxz,double* Vxyz,double* Vyyx,
-    double* Vyyy,double* Vyyz,double* Vzzx,double* Vzzy,double* Vzzz){
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    const work_detail::OutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vzx,Vyy,Vzy,Vzz,
-        Vxxx,Vxxy,Vxxz,Vyyx,Vxyz,Vzzx,Vyyy,Vyyz,Vzzy,Vzzz};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
-#endif
-    for(int i=0;i<NumCoordinates;++i){
-        const auto value=work_detail::coordinate(NumDensityModel,Fai1,Fai2,Lamda1,
-            Lamda2,R1,R2,rho,Latitude[i],Longitude[i],Radius[i],opts);
-        work_detail::store(value,output,i);
-    }
-}
-
-inline void Tesseroid_MagneticEstimate(
-    int NumMagnetizationModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* Mx,const double* My,const double* Mz,
-    int NumCoordinates,const double* Latitude,const double* Longitude,
-    const double* Radius,double AbsTol,double RelTol,double* V,double* Vx,
-    double* Vy,double* Vz,double* Vxx,double* Vxy,double* Vyy,double* Vzx,
-    double* Vzy,double* Vzz){
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    const work_detail::MagneticOutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vyy,Vzx,Vzy,Vzz};
-    for(int i=0;i<NumCoordinates;++i){
-        const auto value=work_detail::magnetic_coordinate(NumMagnetizationModel,
-            Fai1,Fai2,Lamda1,Lamda2,R1,R2,Mx,My,Mz,Latitude[i],Longitude[i],
-            Radius[i],opts);
-        work_detail::store(value,output,i);
-    }
-}
-
-inline void Tesseroid_MagneticEstimateOpenMP(
-    int NumMagnetizationModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* Mx,const double* My,const double* Mz,
-    int NumCoordinates,const double* Latitude,const double* Longitude,
-    const double* Radius,double AbsTol,double RelTol,double* V,double* Vx,
-    double* Vy,double* Vz,double* Vxx,double* Vxy,double* Vyy,double* Vzx,
-    double* Vzy,double* Vzz){
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    const work_detail::MagneticOutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vyy,Vzx,Vzy,Vzz};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
-#endif
-    for(int i=0;i<NumCoordinates;++i){
-        const auto value=work_detail::magnetic_coordinate(NumMagnetizationModel,
-            Fai1,Fai2,Lamda1,Lamda2,R1,R2,Mx,My,Mz,Latitude[i],Longitude[i],
-            Radius[i],opts);
-        work_detail::store(value,output,i);
-    }
-}
-
-#ifdef TLI_ENABLE_MPI
-inline void Tesseroid_GravityEstimateMPI(
-    int NumDensityModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* rho,int NumCoordinates,
-    const double* Latitude,const double* Longitude,const double* Radius,
-    double AbsTol,double RelTol,double* V,double* Vx,double* Vy,double* Vz,
-    double* Vxx,double* Vxy,double* Vyy,double* Vzx,double* Vzy,double* Vzz,
-    double* Vxxx,double* Vxxy,double* Vxxz,double* Vxyz,double* Vyyx,
-    double* Vyyy,double* Vyyz,double* Vzzx,double* Vzzy,double* Vzzz){
-    int rank=0,size=1;
-    MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-    MPI_Comm_size(MPI_COMM_WORLD,&size);
-    std::vector<int> counts(size),displacements(size);
-    for(int p=0;p<size;++p){
-        counts[p]=NumCoordinates/size+(p<NumCoordinates%size?1:0);
-        displacements[p]=p==0?0:displacements[p-1]+counts[p-1];
-    }
-    const int first=displacements[rank],local_count=counts[rank];
-    std::array<std::vector<double>,20> local;
-    for(auto& component:local)component.resize(static_cast<std::size_t>(local_count));
-    std::array<double*,20> local_output{};
-    for(std::size_t k=0;k<local.size();++k)local_output[k]=local[k].data();
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    for(int j=0;j<local_count;++j){
-        const int i=first+j;
-        const auto value=work_detail::coordinate(NumDensityModel,Fai1,Fai2,Lamda1,
-            Lamda2,R1,R2,rho,Latitude[i],Longitude[i],Radius[i],opts);
-        work_detail::store(value,local_output,j);
-    }
-    const work_detail::OutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vzx,Vyy,Vzy,Vzz,
-        Vxxx,Vxxy,Vxxz,Vyyx,Vxyz,Vzzx,Vyyy,Vyyz,Vzzy,Vzzz};
-    for(std::size_t k=0;k<local.size();++k)
-        MPI_Gatherv(local[k].data(),local_count,MPI_DOUBLE,output[k],counts.data(),
-            displacements.data(),MPI_DOUBLE,0,MPI_COMM_WORLD);
-}
-
-inline void Tesseroid_MagneticEstimateMPI(
-    int NumMagnetizationModel,const double* Fai1,const double* Fai2,
-    const double* Lamda1,const double* Lamda2,const double* R1,
-    const double* R2,const double* Mx,const double* My,const double* Mz,
-    int NumCoordinates,const double* Latitude,const double* Longitude,
-    const double* Radius,double AbsTol,double RelTol,double* V,double* Vx,
-    double* Vy,double* Vz,double* Vxx,double* Vxy,double* Vyy,double* Vzx,
-    double* Vzy,double* Vzz){
-    int rank=0,size=1;
-    MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-    MPI_Comm_size(MPI_COMM_WORLD,&size);
-    std::vector<int> counts(size),displacements(size);
-    for(int p=0;p<size;++p){
-        counts[p]=NumCoordinates/size+(p<NumCoordinates%size?1:0);
-        displacements[p]=p==0?0:displacements[p-1]+counts[p-1];
-    }
-    const int first=displacements[rank],local_count=counts[rank];
-    std::array<std::vector<double>,10> local;
-    for(auto& component:local)component.resize(static_cast<std::size_t>(local_count));
-    std::array<double*,10> local_output{};
-    for(std::size_t k=0;k<local.size();++k)local_output[k]=local[k].data();
-    const auto opts=work_detail::options(AbsTol,RelTol);
-    for(int j=0;j<local_count;++j){
-        const int i=first+j;
-        const auto value=work_detail::magnetic_coordinate(NumMagnetizationModel,
-            Fai1,Fai2,Lamda1,Lamda2,R1,R2,Mx,My,Mz,Latitude[i],Longitude[i],
-            Radius[i],opts);
-        work_detail::store(value,local_output,j);
-    }
-    const work_detail::MagneticOutputPointers output{V,Vx,Vy,Vz,Vxx,Vxy,Vyy,Vzx,Vzy,Vzz};
-    for(std::size_t k=0;k<local.size();++k)
-        MPI_Gatherv(local[k].data(),local_count,MPI_DOUBLE,output[k],counts.data(),
-            displacements.data(),MPI_DOUBLE,0,MPI_COMM_WORLD);
-}
-#endif
 
 } // namespace Tesseroid

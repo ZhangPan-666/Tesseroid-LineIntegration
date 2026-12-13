@@ -3,7 +3,7 @@ setlocal
 
 if not defined TLI_ONEAPI_ROOT set "TLI_ONEAPI_ROOT=C:\Program Files (x86)\Intel\oneAPI"
 if not defined TLI_MATLAB_ROOT (
-    echo Set TLI_MATLAB_ROOT to your MATLAB installation directory first.
+    echo Set TLI_MATLAB_ROOT or run build_Tesseroid_LineIntegration_mex from MATLAB.
     exit /b 1
 )
 set "FUNCTIONS_DIR=%~dp0"

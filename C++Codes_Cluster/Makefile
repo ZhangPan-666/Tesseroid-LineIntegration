@@ -1,9 +1,9 @@
 SHELL := /bin/bash
 
-CXX = mpicxx
+CXX = mpiicpc
 STD = -std=c++17
 OPT = -O2 -m64
-FPFLAGS =
+FPFLAGS = -fp-model precise
 CPPFLAGS = -I.
 CXXFLAGS = $(OPT) $(STD) $(FPFLAGS) $(CPPFLAGS)
 

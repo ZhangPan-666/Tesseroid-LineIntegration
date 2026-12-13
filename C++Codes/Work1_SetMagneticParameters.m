@@ -1,10 +1,6 @@
-﻿% Create TFM.ForPar for tesseroid magnetic forward modelling.
-
-clc;
+﻿clc;
 clear;
 close all;
-
-G=1;
 
 Fai0=39;
 LengthFai=10;

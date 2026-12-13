@@ -1,59 +1,78 @@
-# Reproducing experiments
+# Reproducing the manuscript experiments
 
-## Distribution layers
+Start in a clean checkout of `main`. [Works_Zhangetal2026](../Works_Zhangetal2026/) contains the experiment programs, plotting scripts and small result tables. Use [ESM 1](../supplementary/ESM_1.pdf) for figures and distributions and [ESM 2](../supplementary/ESM_2.pdf) for the method. [Validation](VALIDATION.md) summarizes the recorded runs.
 
-The source ZIP is suitable for committing to GitHub. It contains production code, scripts, small CSV summaries, release checks and documentation. The separately supplied data ZIP is a release attachment: extract it into the repository root. Its paths begin with `Works_Zhangetal2026/` or `Tests/`, and `docs/DATA_MANIFEST.csv` lists its original file hashes and sizes.
+[DATA_MANIFEST.csv](DATA_MANIFEST.csv) lists repository-relative paths, byte counts and SHA-256 digests for large inputs and outputs omitted from Git. To reuse an available file, put it at the listed path and compare its hash. To regenerate results, use a separate working copy so that the analysis scripts can write new summaries. Record the commit, input hashes, compiler flags, MPI configuration and run logs. Timing, floating-point results and file hashes can vary across systems.
 
-Neither ZIP contains the manuscript drafts, PDF/reference copies, generated bitmap figures, precompiled executables/MEX, editor backups, global source-model `.ForPar` files, or external third-party assets. Original-file inventory and distribution decisions are recorded in [SOURCE_INVENTORY.csv](SOURCE_INVENTORY.csv).
+## Local experiments
 
-Source is MIT licensed. Archived numerical result arrays in the data attachment are supplied as accompanying research outputs; externally sourced ETOPO/VIM model content and map assets are excluded. A downstream data repository should record a separate data license chosen by the authors; no independent data-license grant is invented here.
+Use the corresponding subdirectory of `Works_Zhangetal2026` for each test. The local C++ scripts target Windows x64 with Intel oneAPI and Visual Studio C++ tools. The analysis scripts were used with MATLAB R2025b.
 
-## Fast release checks
+**Test 1** — In [Test1_GaugeDimensionalReduction](../Works_Zhangetal2026/Test1_GaugeDimensionalReduction/), run these commands in the Intel x64 compiler environment.
 
-Run the CMake/CTest commands in [BUILD.md](BUILD.md). These tests use no external datasets. They compare all 20 ordinary-TLI components with independently integrated Cartesian volume kernels at two separated nonsymmetric observations, check the reference's 20-to-32-node convergence, check the interior Poisson trace and rejected geometry, and compare a constant global TLI-MMSI shell with closed-form results in its three radial regimes. The original regional-grid finite-value smoke test is also retained.
-
-The direct volume reference is intentionally used only at separated exterior points. It would miss distributional contact terms if applied naively inside the source.
-
-## Manuscript experiments
-
-Run scripts from their own experiment directories unless they determine their location from `mfilename`. Preserve archive data before recomputing: the historical drivers use fixed output filenames. Full numerical runs and high-precision quadrature can take hours or require a cluster.
-
-| Folder | Plot / analyze archived data | Recompute |
-| --- | --- | --- |
-| `Test1_GaugeDimensionalReduction` | `figures/plot_Figure2_DimensionalReduction.m` reads the two `summary_current.csv` files | Build MEX; run `run_plus100km`, `run_plus400km`; requires Symbolic Math Toolbox; checkpoints resume existing runs |
-| `Test2_SphericalShellValidation` | `Figures/plot_plus1km`, `plot_minus31km`, `plot_minus15km` read the three archived `.dat` files | Build CMake `shell_validation` with MPI/research ON; run from this folder, e.g. `mpirun -np 4 /path/to/shell_validation 60` for sampling; stride 1 is full grid |
-| `Test3_PolarValidation` | `PlotTest3_AllFigures.m` reads `results/polar_validation.mat` | Build/run `polar_cpp_validation` from this folder with `results/` present, then run `Test3_PolarValidation.m` with the external analytical function configured |
-| `Test4_LaplacePoissonValidation` | `Figure5/Test4_Plot*.m`, `AnalyzeLaplaceError.m`; `.dat` files in data attachment | Build `trace_validation`; inspect/edit its fixed parameter/result filenames per height; three `.ForPar` inputs are included in the data attachment |
-| `Analysis` | `RunValidationAnalysis.m` reads Test1 summaries, polar MAT and Test2/Test4 results | Regenerates CSV statistics and TeX tables from the supplied archived arrays; does not rerun forward modelling |
-| `RunTimeTest1` | `Analyze_RuntimeTest1.m`, `Figures/Figure_RuntimeTest_1km.m` read the full timing CSV | Build `Test_RuntimeTest` with MPI/research ON; full run has 160,801 observations and repetitions |
-| `RunTimeTest2` | Plotting requires archived result files and external map resources | Generate `MSIG.ForPar` from external resampled ETOPO arrays, then run appropriate mass-shell MPI driver |
-| `RunTimeTest3` | Plotting requires `ResultM.dat` and external map resources | Generate `MSIM.ForPar` from external VIM data, then run appropriate magnetization-shell MPI driver |
-
-MATLAB R2025b was used in the source project. Symbolic Math Toolbox is needed for VPA references; Mapping Toolbox and external plotting helpers are needed by the global map scripts. MATLAB's own OpenMP MEX wrappers do not need Parallel Computing Toolbox.
-
-## External inputs
-
-The following dependencies were absent from the requested source directory. Their paths are now environment variables, with explicit missing-input messages:
-
-| Variable | Expected contents | Needed by |
-| --- | --- | --- |
-| `TLI_ETOPO_DIR` | `ETOPO_<spacing>Degree.dat` tables in the exact resampled layout expected by the scripts; height column is converted from km to m | RunTimeTest2 input generator; coordinate generator writes here |
-| `TLI_VIM_FILE` | Path to `7-VIMModel.dat`, in the source project's VIM column convention | RunTimeTest3 input generator |
-| `TLI_POLAR_REFERENCE_DIR` | Directory containing `Tesseroid_AnalyticalPolar_vpa.m` and its dependencies | Recomputing polar analytical reference |
-| `TLI_TRACE_REFERENCE_DIR` | External historical comparison `ResultsPan_<height>.dat` files | Optional `CompareTracePan.m` only |
-| `TLI_GEOCONTOUR_DIR` | `SAGP_Contour` helpers, shapefiles and MAT resources named in the map scripts | Recreating the original global map style |
-
-Example configuration in MATLAB:
-
-```matlab
-setenv('TLI_VIM_FILE','/path/to/7-VIMModel.dat')
-setenv('TLI_POLAR_REFERENCE_DIR','/path/to/analytical-reference-functions')
+```sh
+python -m pip install -r requirements.txt
+python -B test1.py --self-test
+python -B test1.py --production
+python -B test1.py
+python -B test1.py --plot-only
 ```
 
-The release does not invent download URLs, provenance, original dataset version numbers or redistribution permissions for these local inputs. To make global benchmark input generation fully self-contained, the authors should archive the resampling scripts and precise external model references. The provided raw benchmark outputs still allow result analysis, with the limitations stated below.
+The production step builds a binary64 driver with `icx-cl`. The default run computes all three reference routes at 28, 40 and 52 decimal digits for both heights. Use `--workers 4` to reduce the default 15 processes. The default output directory is `reproduction/`.
 
-## Version correspondence
+**Tests 2–5** — In [Test3_PolarValidation](../Works_Zhangetal2026/Test3_PolarValidation/), use `.\RunPolarValidation.ps1 -Smoke` for a 40-point C++ check. For all four profiles, run `.\RunPolarValidation.ps1 -AnalyticalFolder <folder>` with the external `Tesseroid_AnalyticalPolar_vpa.m` and its dependencies in that folder. This step requires Symbolic Math Toolbox. Override `-CompilerBin`, `-VcVars` and `-Matlab` as needed. With a matching `results/polar_validation.mat`, use `Test3_PolarValidation(PlotOnly=true)` in MATLAB to redraw the profiles.
 
-Several old README files described an earlier far-field GL6 line path, whereas the current production `point_estimate` uses 2D far-field integration. Older runtime notes also described a different source discretization. The manuscript itself records this provenance gap. Release documentation now describes the current source, while copied numerical tables and archived binary arrays remain historical evidence. Their original SHA-256 values are retained. They have **not** been relabelled as freshly recomputed results of this publication candidate.
+**Tests 9–11** — In [Test4_LaplacePoissonValidation](../Works_Zhangetal2026/Test4_LaplacePoissonValidation/), restore the three `TFG_*.ForPar` files or create them in MATLAB.
 
-Before attaching scientific accuracy claims to a final tag, recompute the relevant full experiments at that tag and record compiler, flags, hardware, effective tolerances, input hashes, convergence/budget diagnostics, output hashes and timings. In particular, constant-shell symmetry and small trace residuals do not replace componentwise checks for nonuniform shells or near-boundary single-body fields.
+```matlab
+[lon,lat] = meshgrid(100.05:0.1:140.05,20.05:0.1:60.05);
+n = numel(lon);
+for h = [1 -31 -15]
+    file = sprintf('TFG_%dkm.ForPar',h);
+    assert(~isfile(file))
+    fid = fopen(file,'w','ieee-le');
+    fwrite(fid,[1e-16 1e-16],'double');
+    fwrite(fid,1,'int32');
+    fwrite(fid,[30 50 110 130 6341.2 6371.2 1],'double');
+    fwrite(fid,n,'int32');
+    fwrite(fid,[lon(:) lat(:) (6371.2+h)*ones(n,1)],'double');
+    fclose(fid);
+end
+```
+
+Run `.\RunTraceValidation.ps1 -MatlabExe <matlab.exe> -OutDir <new-directory>` in PowerShell. It compiles the driver, evaluates all three heights with 15 OpenMP threads and calls `AnalyzeLaplaceError`. Set `TLI_ONEAPI_ROOT` if the compiler installation uses a different location.
+
+## Cluster experiments
+
+Run `python sync_cluster.py --check-sources` from `Works_Zhangetal2026` to check the four standalone C++ programs and their manifests without the large arrays. Run `python sync_cluster.py --prepare-shell` there to create the three uniform-shell inputs from `Inputs.json`. Test 12 builds its grid internally.
+
+Tests 13 and 14 need external source grids. Set `TLI_REFERENCE_ROOT` to the root of the companion two-dimensional integration project. Set `TLI_GEOCONTOUR_DIR` to the directory containing `SAGP_Contour.m` and the mapping resources used by the MATLAB plots. The mapping helpers, boundary data and upstream model grids are external dependencies.
+
+- **Test 13.** The input generator reads `Works_Zhangetal2026/RunTimeTest2/ETOPO_<spacing>Degree.dat` under `TLI_REFERENCE_ROOT`. Each resampled table contains longitude and latitude in degrees and height in kilometres, with latitude varying fastest. In MATLAB, from `RunTimeTest2`, run the following loop.
+
+```matlab
+for h = [10 5 2 1 0.5 0.25 0.1 0.05]
+    PlotRunTimeTest2Vz('prepare',h,sprintf('MSIG_%g.ForPar',h))
+end
+```
+
+- **Test 14.** In `RunTimeTest3` run `PlotRunTimeTest3Magnetic('prepare','MSIM.ForPar')` in MATLAB. The source `Applications/Magnetic/7-VIMModel.dat` has 1,440 × 720 rows and nine columns. The writer selects columns 6, 5, 7, 8 and 9 for the upper radius, lower radius and magnetization components. The optional `AuditMagneticConventions.py` also reads upstream magnetization files and the original two-dimensional Test 14 inputs and output.
+
+Compare the generated files with `Inputs.json`. With all inputs present, run `python sync_cluster.py --check` from `Works_Zhangetal2026`. A different resampling, input order or rounding can change the hashes. Treat such a model as a separate experiment.
+
+For each experiment, upload its `Cluster_*.sha256` and all files listed in it to an empty Slurm working directory. Preserve file bytes and LF endings. From that directory run `sha256sum --check Cluster_*.sha256` and then `sbatch run.pbs`. The default allocation is 40 nodes × 45 ranks, with one thread per rank and Intel MPI via PMI-2. Use `sbatch` options to adapt the partition or allocation. The job builds the executable and runs all cases without Python on the cluster.
+
+| Tests | Experiment | Result directory | Expected `OK` rows | MATLAB analysis |
+| --- | --- | --- | ---: | --- |
+| 6–8 | `Test2_SphericalShellValidation` | `Results_Shell` | 3 | `plot_shell_results` |
+| 12 | `RunTimeTest1` | `Results_RT1` | 1 | `Analyze_RuntimeTest1` |
+| 13 | `RunTimeTest2` | `Results_RT2` | 16 | `PlotRunTimeTest2Vz` |
+| 14 | `RunTimeTest3` | `Results_RT3` | 2 | `PlotRunTimeTest3Magnetic` |
+
+Check `RuntimeSummary.csv` for the expected cases and verify each output against its `sha256` column. Copy the results into the corresponding experiment directory, including `RunConfig.txt` and any `RunTimeRecord.m`, then run the listed MATLAB command. The source grids in Tests 13 and 14 are global. Their 241,001 observation points span 130°–150° E and 10°–40° N at 0.05° spacing and radius 6,386.2 km.
+
+## Interpreting the records
+
+The packaged `RunConfig.txt` files describe the measured jobs. The public scripts use portable working directories, so their manifest hashes differ from the submitted packages. Job 11822 also predates edits to polar evaluation and the scope of a C++ constant. Compare hashes within the same run.
+
+Test 12 CSV times use seconds. Tables S12–S13 convert them to milliseconds. The Test 13 refinement metrics compare the stacked independent components of each order with the 0.05° output. In Test 14 sum the three raw diagonal terms before multiplying by 100 for pT/m. The ten map factors are −0.1 for the scalar and +100 for each vector and gradient entry. The [direct-check CSV](../Works_Zhangetal2026/RunTimeTest3/Results_RT3/magnetic_direct_check.csv) contains the reference values and signed differences at 284 sites. Those checks are separate from the two timed runs.

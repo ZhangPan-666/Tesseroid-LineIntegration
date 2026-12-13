@@ -6,8 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace Tesseroid {
 
@@ -19,26 +17,6 @@ enum class Component {
     Vxxx, Vxxy, Vxxz, Vxyy, Vxyz, Vxzz,
     Vyyy, Vyyz, Vyzz, Vzzz
 };
-
-inline const char* component_name(Component c) {
-    static constexpr const char* names[] = {
-        "V", "Vx", "Vy", "Vz", "Vxx", "Vxy", "Vxz", "Vyy", "Vyz", "Vzz",
-        "Vxxx", "Vxxy", "Vxxz", "Vxyy", "Vxyz", "Vxzz", "Vyyy", "Vyyz", "Vyzz", "Vzzz"};
-    return names[static_cast<std::size_t>(c)];
-}
-
-inline Component component(const std::string& name) {
-    for (int i = 0; i < 20; ++i) {
-        const auto c = static_cast<Component>(i);
-        if (name == component_name(c)) return c;
-    }
-    if (name == "Vzx") return Component::Vxz;
-    if (name == "Vzy") return Component::Vyz;
-    if (name == "Vyyx") return Component::Vxyy;
-    if (name == "Vzzx") return Component::Vxzz;
-    if (name == "Vzzy") return Component::Vyzz;
-    throw std::invalid_argument("unknown gravity component: " + name);
-}
 
 inline int component_order(Component c) {
     const int i = static_cast<int>(c);
@@ -106,23 +84,29 @@ struct JetContext {
     std::array<JetProduct,84> products{};
     std::size_t index_count=0,product_count=0;
 };
-inline const std::array<JetContext,21>& jet_context_table(){
-    static const std::array<JetContext,21> table=[] {
-        std::array<JetContext,21> result{};
-        for(std::size_t target=0;target<result.size();++target){
-            const bool full=target==20;
-            const auto alpha=full?JetExponent{3,3,3}:jet_exponent[target];
-            auto& context=result[target];
-            for(std::size_t i=0;i<jet_exponent.size();++i){
-                const auto beta=jet_exponent[i];
-                if(full||(beta.x<=alpha.x&&beta.y<=alpha.y&&beta.z<=alpha.z))
-                    context.indices[context.index_count++]=static_cast<std::uint8_t>(i);
-            }
-            for(const auto& product:jet_products){
-                const auto beta=jet_exponent[product.out];
-                if(full||(beta.x<=alpha.x&&beta.y<=alpha.y&&beta.z<=alpha.z))
-                    context.products[context.product_count++]=product;
-            }
+inline constexpr std::size_t jet_hessian_row = 21;
+inline const auto& jet_context_table() {
+    static const auto table = [] {
+        std::array<JetContext, jet_hessian_row + 3> result{};
+        for (std::size_t target = 0; target < result.size(); ++target) {
+            auto needed = [target](JetExponent b) {
+                if (target == 20)
+                    return true;
+                if (target >= jet_hessian_row) {
+                    const int order = b.x + b.y + b.z;
+                    const int powers[] = {b.x, b.y, b.z};
+                    return order < 2 || (order == 2 && powers[target - jet_hessian_row] > 0);
+                }
+                const auto a = jet_exponent[target];
+                return b.x <= a.x && b.y <= a.y && b.z <= a.z;
+            };
+            auto& context = result[target];
+            for (std::size_t i = 0; i < jet_exponent.size(); ++i)
+                if (needed(jet_exponent[i]))
+                    context.indices[context.index_count++] = static_cast<std::uint8_t>(i);
+            for (const auto& product : jet_products)
+                if (needed(jet_exponent[product.out]))
+                    context.products[context.product_count++] = product;
         }
         return result;
     }();
@@ -274,9 +258,14 @@ template<std::size_t N> inline SourceJet<N> sqrt(const SourceJet<N>&x){
     return z;
 }
 template<std::size_t N> inline SourceJet<N> log(const SourceJet<N>&x){
-    SourceJet<N>xp;for(std::size_t n=0;n<N;++n)xp.a[n]=x.a[n+1]*static_cast<double>(n+1);
-    const SourceJet<N>q=xp/x;SourceJet<N>z;z.a[0]=log(x.a[0]);
-    for(std::size_t n=0;n<N;++n)z.a[n+1]=q.a[n]/static_cast<double>(n+1);
+    SourceJet<N> xp;
+    for (std::size_t n = 0; n < N; ++n)
+        xp.a[n] = x.a[n + 1] * static_cast<double>(n + 1);
+    const SourceJet<N> q = xp / x;
+    SourceJet<N> z;
+    z.a[0] = log(x.a[0]);
+    for (std::size_t n = 0; n < N; ++n)
+        z.a[n + 1] = q.a[n] / static_cast<double>(n + 1);
     return z;
 }
 
@@ -554,12 +543,25 @@ inline Jet w_hat_divided_difference_c(const Prism &prism, const Jet &r, const Di
     return local(prism.r1, prism.r2);
 }
 
+inline std::array<int, 3> multi_index(Component c) {
+    switch (c) {
+    case Component::V: return {0,0,0};
+    case Component::Vx: return {1,0,0}; case Component::Vy: return {0,1,0}; case Component::Vz: return {0,0,1};
+    case Component::Vxx: return {2,0,0}; case Component::Vxy: return {1,1,0}; case Component::Vxz: return {1,0,1};
+    case Component::Vyy: return {0,2,0}; case Component::Vyz: return {0,1,1}; case Component::Vzz: return {0,0,2};
+    case Component::Vxxx: return {3,0,0}; case Component::Vxxy: return {2,1,0}; case Component::Vxxz: return {2,0,1};
+    case Component::Vxyy: return {1,2,0}; case Component::Vxyz: return {1,1,1}; case Component::Vxzz: return {1,0,2};
+    case Component::Vyyy: return {0,3,0}; case Component::Vyyz: return {0,2,1}; case Component::Vyzz: return {0,1,2};
+    case Component::Vzzz: return {0,0,3};
+    }
+    return {0,0,0};
+}
+
 inline double factorial(int n) { return n < 2 ? 1.0 : (n == 2 ? 2.0 : 6.0); }
-inline double derivative(const Jet& jet, Component component) {
-    const auto index = static_cast<std::size_t>(component);
-    if (index >= jet_exponent.size()) return jet.value();
-    const auto& powers = jet_exponent[index];
-    return jet.a[index] * factorial(powers.x) * factorial(powers.y) * factorial(powers.z);
+inline double derivative(const Jet& x, Component c) {
+    const auto m = multi_index(c);
+    return x.at(m[0],m[1],m[2])*
+           factorial(m[0])*factorial(m[1])*factorial(m[2]);
 }
 
 using Components = std::array<double,20>;
@@ -572,34 +574,6 @@ inline Components derivatives(const Jet& x) {
 }
 
 } // namespace detail
-
-inline std::array<Edge,4> edges(const Prism& p) {
-    return {Edge{EdgeKind::Latitude,p.lat1,p.lon1,p.lon2,-1},
-            Edge{EdgeKind::Latitude,p.lat2,p.lon1,p.lon2,+1},
-            Edge{EdgeKind::Longitude,p.lon1,p.lat1,p.lat2,-1},
-            Edge{EdgeKind::Longitude,p.lon2,p.lat1,p.lat2,+1}};
-}
-
-inline detail::Jet edge_kernel(const Prism& prism,const Point& point,const Edge& edge,double parameter) {
-    using namespace detail;
-    const Jet r=observation_radius_jet(point.r);
-    const auto frame=local_frame(point,r);
-    const bool latitude=edge.kind==EdgeKind::Latitude;
-    const double lat=latitude ? edge.fixed : parameter,lon=latitude ? parameter : edge.fixed;
-    const auto geometry=local_edge(frame,lat,lat-frame.lat,lon-frame.lon,edge.kind);
-    return edge.sign*(latitude ? std::cos(lat) : 1.0)*geometry.tangent*
-           (prism.r2-prism.r1)*w_hat(prism,r,geometry.angle);
-}
-
-inline double kernel(Component component,const Prism& prism,const Point& point,const Edge& edge,double parameter) {
-    const detail::ScopedJetContext context(static_cast<std::size_t>(component));
-    return detail::derivative(edge_kernel(prism,point,edge,parameter),component);
-}
-
-inline detail::Components kernel_all(const Prism& prism,const Point& point,const Edge& edge,double parameter) {
-    const detail::ScopedJetContext context(20);
-    return detail::derivatives(edge_kernel(prism,point,edge,parameter));
-}
 
 // Pair opposite edges after factoring out their angular spacing and radial thickness.
 namespace detail {
@@ -660,55 +634,22 @@ inline detail::Jet paired_kernel_jet(const Prism &prism, const detail::PreparedP
     return 0.5 * ((ap + am) * dw + (wp + wm) * da);
 }
 
-inline detail::Jet paired_kernel_jet(const Prism &prism, const detail::PreparedPairedKernel &p,
-                                     double parameter) {
-    const double origin = p.kind == EdgeKind::Latitude ? p.frame.lon : p.frame.lat;
-    return paired_kernel_jet(prism, p, parameter, parameter - origin);
-}
-
-inline detail::Jet paired_kernel_jet(const Prism &prism, const Point &point, EdgeKind kind,
-                                     double parameter) {
-    return paired_kernel_jet(prism, prepare_paired_kernel(prism, point, kind), parameter);
-}
-
 inline double paired_kernel_prepared(Component component, const Prism &prism,
-                                     const detail::PreparedPairedKernel &prepared, double parameter) {
+                                     const detail::PreparedPairedKernel &p, double parameter) {
     const detail::ScopedJetContext context(static_cast<std::size_t>(component));
-    return detail::derivative(paired_kernel_jet(prism, prepared, parameter), component);
-}
-
-inline detail::Components paired_kernel_all(const Prism &prism, const Point &point, EdgeKind kind,
-                                            double parameter) {
-    const detail::ScopedJetContext context(20);
-    return detail::derivatives(paired_kernel_jet(prism, point, kind, parameter));
-}
-
-inline double paired_kernel(Component component, const Prism &prism, const Point &point, EdgeKind kind,
-                            double parameter) {
-    const detail::ScopedJetContext context(static_cast<std::size_t>(component));
-    return detail::derivative(paired_kernel_jet(prism, point, kind, parameter), component);
-}
-
-inline detail::Jet scaled_spherical_flux(const Prism &prism, const Point &point) {
-    const double half = 0.5 * (prism.lat2 - prism.lat1);
-    const double mid = prism.lat1 + half;
-    return detail::radial_f_divided_difference(prism.r1, prism.r2, detail::observation_radius_jet(point.r)) *
-           (std::cos(mid) * detail::sinc(half));
-}
-
-inline detail::Components scaled_explicit_all(const Prism &prism, const Point &point) {
-    const detail::ScopedJetContext context(20);
-    return detail::derivatives(scaled_spherical_flux(prism, point));
+    const double origin = p.kind == EdgeKind::Latitude ? p.frame.lon : p.frame.lat;
+    return detail::derivative(paired_kernel_jet(prism, p, parameter, parameter - origin), component);
 }
 
 inline double scaled_explicit(Component component, const Prism &prism, const Point &point) {
-    const detail::ScopedJetContext context(static_cast<std::size_t>(component));
-    return detail::derivative(scaled_spherical_flux(prism, point), component);
-}
-
-inline double explicit_term(Component component, const Prism &prism, const Point &point) {
-    return (prism.r2 - prism.r1) * (prism.lat2 - prism.lat1) * (prism.lon2 - prism.lon1) *
-           scaled_explicit(component, prism, point);
+    using namespace detail;
+    const ScopedJetContext context(static_cast<std::size_t>(component));
+    const Jet r = observation_radius_jet(point.r);
+    const double hc = 0.5 * (prism.lat2 - prism.lat1);
+    const double latc = 0.5 * (prism.lat1 + prism.lat2);
+    const double sinc = detail::sinc(hc);
+    const Jet fdd = radial_f_divided_difference(prism.r1, prism.r2, r);
+    return derivative(fdd * (std::cos(latc) * sinc), component);
 }
 
 } // namespace Tesseroid

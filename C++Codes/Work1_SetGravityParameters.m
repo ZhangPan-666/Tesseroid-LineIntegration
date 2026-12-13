@@ -1,10 +1,6 @@
-﻿% Create TFG.ForPar for tesseroid gravity forward modelling.
-
-clc;
+﻿clc;
 clear;
 close all;
-
-G=1;
 
 Fai0=39;
 LengthFai=10;
