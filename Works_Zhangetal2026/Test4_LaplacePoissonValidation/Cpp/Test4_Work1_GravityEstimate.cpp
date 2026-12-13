@@ -26,7 +26,11 @@ void read(std::ifstream& stream, T* data, std::size_t count = 1) {
 
 } // namespace
 
+#ifdef _MSC_VER
 int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
     if (argc != 3) {
         std::cerr << "Usage: Test4_Work1_GravityEstimate input.ForPar output.dat\n";
         return 2;
