@@ -27,9 +27,9 @@ These checks run without MATLAB, MPI, OpenMP or the full experiment data. The pa
 | `BUILD_TESTING` | ON | Local regression tests |
 | `TLI_BUILD_OPENMP` | OFF | OpenMP gravity and magnetic drivers for TLI |
 | `TLI_BUILD_MPI` | OFF | MPI drivers for TLI and TLI-MMSI |
-| `TLI_BUILD_RESEARCH` | OFF | Polar, trace and kernel studies, plus the four standalone experiments on Linux with MPI enabled |
+| `TLI_BUILD_RESEARCH` | OFF | Polar and trace validations (require OpenMP), kernel studies and, on Linux with MPI, four standalone experiments |
 
-For example, build the four research executables on Linux with an MPI C++ toolchain.
+Build the research targets on Linux with an MPI C++ toolchain and the OpenMP development libraries. Only the polar and trace validation targets link OpenMP in this configuration.
 
 ```sh
 cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DTLI_BUILD_MPI=ON -DTLI_BUILD_RESEARCH=ON
