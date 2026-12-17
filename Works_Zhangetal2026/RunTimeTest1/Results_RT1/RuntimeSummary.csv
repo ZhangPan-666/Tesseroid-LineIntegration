@@ -1,2 +1,0 @@
-test,spacing_deg,mode,status,points,ranks,program_seconds,wall_seconds,job_id,input,output,sha256,log,error
-12,,per_component,OK,160801,1800,1589.160000,1596.875,11823,,Results_RT1/RuntimeTest_LaplacePoisson_HeightPlus1km.csv,e7cdad58006101e47a8eae9ca4a77088d115e11d55152d3cc3b54e71556aa440,Results_RT1/logs/11823/T12_1km_per_component.log,
